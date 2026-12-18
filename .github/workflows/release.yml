@@ -6,7 +6,7 @@ on:
       version:
         description: 'Release/test version tag without leading v'
         required: true
-        default: '1.3.0'
+        default: '1.3.1'
         type: string
       publish:
         description: 'Create or update a GitHub release'
@@ -32,18 +32,22 @@ jobs:
       - name: Resolve release settings
         id: release
         shell: bash
+        env:
+          version: ${{ inputs.version }}
+          publish: ${{ inputs.publish }}
+          draft: ${{ inputs.draft }}
         run: |
           set -euo pipefail
 
-          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
               version="${GITHUB_REF#refs/tags/v}"
               publish=true
               draft=false
-          else
-              version="${{ inputs.version }}"
-              publish="${{ inputs.publish }}"
-              draft="${{ inputs.draft }}"
+          elif [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF" != "refs/tags/v$version" ]]; then
+              echo "Dispatch version does not match selected tag" >&2
+              exit 1
           fi
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-test\.[0-9]+)?$ ]] || exit 1
 
           private_test=false
           if [[ "${version}" == *-test.* ]]; then
@@ -77,6 +81,9 @@ jobs:
           java-version: 21
           cache: gradle
 
+      - name: Validate shell and WebUI contracts
+        run: bash scripts/check-contracts.sh
+
       - name: Build release zip
         shell: bash
         run: |
@@ -90,11 +97,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          zip_path=$(find app/build/distributions/release -maxdepth 1 -name '*.zip' -type f | sort | tail -n 1)
-          if [[ -z "${zip_path}" ]]; then
-              echo "No Magisk module zip produced" >&2
-              exit 1
-          fi
+          version="${{ steps.release.outputs.version }}"
+          zip_path="app/build/distributions/release/BCR-Headless-$version-headless.zip"
+          bash scripts/verify-release.sh "$version" "$zip_path"
           echo "path=${zip_path}" >> "${GITHUB_OUTPUT}"
           echo "name=$(basename "${zip_path}")" >> "${GITHUB_OUTPUT}"
 
@@ -103,12 +108,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          checksum_path="${{ steps.zip.outputs.path }}.sha256"
-          sha256sum "${{ steps.zip.outputs.path }}" > "${checksum_path}"
+          zip_path="${{ steps.zip.outputs.path }}"
+          checksum_path="$zip_path.sha256"
+          (
+              cd "$(dirname "$zip_path")"
+              name=$(basename "$zip_path")
+              sha256sum "$name" > "$name.sha256"
+              sha256sum -c "$name.sha256"
+          )
           echo "path=${checksum_path}" >> "${GITHUB_OUTPUT}"
 
       - name: Upload workflow artifact
-        if: ${{ steps.release.outputs.private_test != 'true' && (steps.release.outputs.publish != 'true' || steps.release.outputs.draft != 'true') }}
+        if: ${{ steps.release.outputs.private_test != 'true' && steps.release.outputs.draft != 'true' && steps.release.outputs.publish != 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.zip.outputs.name }}
@@ -126,7 +137,7 @@ jobs:
           body_path: RELEASE.md
           draft: ${{ steps.release.outputs.draft }}
           prerelease: ${{ contains(steps.release.outputs.version, '-') }}
-          make_latest: ${{ steps.release.outputs.draft == 'true' && 'false' || 'legacy' }}
+          make_latest: ${{ steps.release.outputs.draft == 'true' && 'false' || 'true' }}
           target_commitish: ${{ github.sha }}
           files: |
             ${{ steps.zip.outputs.path }}

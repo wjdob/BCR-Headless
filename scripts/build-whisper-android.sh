@@ -121,5 +121,9 @@ EOF
     } >> "${manifest}"
 done
 
-sha256sum "${out_dir}"/*.zip "${manifest}" > "${out_dir}/SHA256SUMS"
+(
+    cd "$out_dir"
+    sha256sum *.zip transcriber-tools.env > SHA256SUMS
+    sha256sum -c SHA256SUMS
+)
 echo "Wrote transcriber tool packages to ${out_dir}"
