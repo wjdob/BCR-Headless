@@ -10,3 +10,4 @@ for file in app/magisk/webroot/*.js; do
     node --check "$file"
 done
 node scripts/test-webui.mjs
+node --test scripts/test-release.mjs

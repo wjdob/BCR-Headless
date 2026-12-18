@@ -18,7 +18,12 @@ const base = major * 1000000 + minor * 10000 + patch * 100;
 if (version.includes("-test.")) {
     assert.ok(Number(props.versionCode) > base && Number(props.versionCode) < base + 99);
 } else {
-    const info = JSON.parse(fs.readFileSync("app/magisk/updates/release/info.json", "utf8"));
+    const feed = "app/magisk/updates/release/";
+    const live = JSON.parse(fs.readFileSync(feed + "info.json", "utf8"));
+    // Keep the last working download live while a release is built and published.
+    const staged = fs.existsSync(feed + "next.json");
+    const info = staged ? JSON.parse(fs.readFileSync(feed + "next.json", "utf8")) : live;
+    if (staged) assert.ok(info.versionCode > live.versionCode, "Staged feed must advance versionCode");
     const repo = "https://github.com/" + (process.env.GITHUB_REPOSITORY || "wjdob/BCR-Headless");
     assert.equal(info.version, version);
     assert.equal(info.versionCode, base + 99);

@@ -227,6 +227,54 @@ Optional Gradle properties:
 - `-PprojectUrl=https://github.com/<you>/<repo>`
 - `-PreleaseMetadataBranch=main`
 
+## Publishing A Release
+
+1. Update the version, release notes and changelogs. Stage the next Magisk
+   metadata in `app/magisk/updates/release/next.json` using the same fields as
+   `info.json`. Leave `info.json` pointing to the last working download.
+2. Push the release commit to `main` first and wait for CI. Tag that exact
+   commit `vX.Y.Z` and push the tag. The workflow does not create or move tags.
+3. The build job keeps the verified ZIP and checksum for 30 days. The publish
+   job verifies the tag, commit and files, then checks both uploaded digests
+   before publishing. It never replaces assets or promotes a private draft.
+4. Download both files from the public release and run `sha256sum -c` on the
+   checksum. Once verified, rename `next.json` over `info.json` and commit that
+   change to `main`. This last step enables the update for Magisk users.
+
+For a manual build, use **Release module** with `publish=false`. Set
+`draft=false` for a downloadable stable artifact. Private tests require a
+`-test.N` version, `draft=true` and `publish=true` to attach files to an
+unpublished draft. No draft ZIP is stored as an Actions artifact.
+
+### Recovering Publication
+
+If the **publish** job fails, correct the cause and select **Re-run failed jobs**
+on the original run. The job reuses that run's artifact, resumes a matching
+draft and stops on conflicting assets. Do not retag, replace a published ZIP,
+or rerun the entire workflow to retry publication.
+
+If GitHub denies the workflow token, a maintainer can publish the same files
+with an authenticated GitHub CLI. In a clean checkout of the exact release tag,
+verify the run's repository, workflow and `headSha` against `git rev-parse HEAD`
+before using the build job's artifact. In Bash:
+
+```bash
+set -e
+version=X.Y.Z
+run_id=RUN_ID
+gh run view "$run_id" --json workflowName,headSha,headBranch
+test "$(gh run view "$run_id" --json headSha --jq .headSha)" = "$(git rev-parse HEAD)"
+dir=$(mktemp -d)
+zip="BCR-Headless-$version-headless.zip"
+gh run download "$run_id" --name "$zip" --dir "$dir"
+bash scripts/verify-release.sh "$version" "$dir/$zip"
+node scripts/publish-release.mjs "$version" "$dir" --publish
+```
+
+Use this only for stable releases built with this workflow. An already
+published matching release is a no-op. A different digest, missing public
+asset or unrelated draft requires manual review.
+
 ## License
 
 This project remains GPLv3. See [`LICENSE`](./LICENSE).
