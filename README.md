@@ -45,6 +45,7 @@ runtime and WebUI:
 - Magisk and KernelSU module packaging
 - stereo `VOICE_CALL` capture when supported, with mono fallback
 - `WAV/PCM`, `OGG/Opus`, and `M4A/AAC` recording formats
+- separate Opus and AAC quality preferences with estimated storage per hour
 - configurable output directory and minimum recording duration
 - optional module recording history
 - compact, searchable, paginated recording library
@@ -104,6 +105,22 @@ For details, select **Diagnostics > Run probe** and look for
 `recording.available_formats`, `recording.format.opus.error` or `recording.format.aac.error`.
 If the selected encoder is unavailable when a call starts, the recorder uses
 WAV for that call and keeps your preference for the next one.
+
+Choose **Recorder settings > Recording format** to use Opus or AAC. Each
+format remembers its own bitrate. **High** matches the previous defaults.
+WAV remains the default recording format and has no bitrate control.
+
+| Quality | OGG/Opus (kbps per channel) | M4A/AAC (kbps per channel) |
+| --- | ---: | ---: |
+| Storage saver | 12 | 24 |
+| Balanced | 24 | 48 |
+| High | 48 | 64 |
+| Custom | 6 to 255 | 24 to 128 |
+
+The hourly estimate uses the selected mode. Stereo targets twice the mono
+bitrate; actual sizes depend on the encoder and whether capture falls back
+to mono. If the encoder rejects a selected rate during setup, the recorder
+retries at High for that call. Existing files are not converted.
 
 ### Library
 
@@ -184,6 +201,8 @@ Run the action script without arguments to display the complete command list.
 - `recording.log_enabled`
 - `recording.stereo`
 - `recording.format`
+- `recording.opus_kbps` (default `48`, per channel)
+- `recording.aac_kbps` (default `64`, per channel)
 - `recording.available_formats`
 - `debug.enabled`
 - `transcriber.enabled`
@@ -205,8 +224,8 @@ This rebuild uses its own version line and does not inherit the original BCR
 release numbering.
 
 - `1.0.0` is the first standalone headless release
-- `1.3.0` is the previous public release
-- `1.3.1` is the current public release
+- `1.3.1` is the previous public release
+- `1.3.2` is the current public release
 
 ## Building And Testing
 
@@ -215,7 +234,7 @@ Use JDK 21 and an Android SDK, then run:
 ```bash
 ./gradlew --no-daemon build zipRelease
 bash scripts/check-contracts.sh
-bash scripts/verify-release.sh 1.3.1 app/build/distributions/release/BCR-Headless-1.3.1-headless.zip
+bash scripts/verify-release.sh 1.3.2 app/build/distributions/release/BCR-Headless-1.3.2-headless.zip
 ```
 
 Open `app/magisk/webroot/index.html?mock=1` through a local HTTP server to use

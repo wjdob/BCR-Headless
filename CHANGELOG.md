@@ -1,3 +1,14 @@
+### Version 1.3.2
+
+- Finalize new OGG/Opus recordings with a correct end-of-stream marker and
+  page checksum for stricter players. Adapted from [BCR #922](https://github.com/chenxiaolong/BCR/pull/922).
+- Use AAC-LC on Android 14 and earlier, including at low bitrates, following
+  [BCR #962](https://github.com/chenxiaolong/BCR/pull/962).
+- Added Storage saver, Balanced, High and Custom recording quality for Opus
+  and AAC. Each codec remembers its own bitrate per channel. The WebUI
+  estimates storage per hour, and High preserves the previous defaults.
+- WAV/PCM remains the default. No changes to audio sources or existing media.
+
 ### Version 1.3.1
 
 - Fixed [#1](https://github.com/wjdob/BCR-Headless/issues/1): Recorder retries

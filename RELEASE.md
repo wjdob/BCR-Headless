@@ -1,19 +1,17 @@
-# BCR Headless 1.3.1
+# BCR Headless 1.3.2
 
-**Recording formats:** Fixed [#1](https://github.com/wjdob/BCR-Headless/issues/1).
-After updating and rebooting, open Recorder. Refresh if only WAV appears.
-Diagnostics > Run probe now reports individual encoder errors.
+**Recording quality:** Select OGG/Opus or M4A/AAC in **Recorder settings**
+to choose Storage saver, Balanced, High or a custom bitrate. The estimated
+storage per hour updates as you change quality or capture mode.
 
-- Recorder changes wait for active calls to finish. History errors no longer
-  delete completed audio. Improved handling of consecutive calls and caller lookup.
-- Improved update preservation, queue recovery and transcript conflict handling.
-- Fixed stereo and mono component selection, model verification and removal.
-- Reduced polling work and fixed cross-page selection and stale status.
+- Improved compatibility with players that require a final OGG end marker.
+- Fixed low-bitrate AAC compatibility on Android 14 and earlier.
+- High retains the previous rates: 48 kbps per channel for Opus and 64 for AAC.
+  Preferences are saved separately for each format.
 
-**Upgrading:** Install the ZIP over the existing module and reboot. Allow
-enough space for a staged copy of downloaded components. Run Prepare Components
-if the selected model fails verification. Recording and transcription remain
-device-dependent.
+**Upgrading:** Install the ZIP over your current module and reboot. WAV/PCM
+remains the default for new installs. The fixes apply to new recordings;
+existing files and capture mode are unchanged.
 
-[Installation](https://github.com/wjdob/BCR-Headless/blob/v1.3.1/README.md) |
-[Changelog](https://github.com/wjdob/BCR-Headless/blob/v1.3.1/CHANGELOG.md)
+[Installation](https://github.com/wjdob/BCR-Headless/blob/v1.3.2/README.md) |
+[Changelog](https://github.com/wjdob/BCR-Headless/blob/v1.3.2/CHANGELOG.md)
