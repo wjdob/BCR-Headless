@@ -99,7 +99,7 @@ config_delete() {
 }
 
 config_list() {
-    keys="recording.enabled output.dir recording.min_duration recording.log_enabled recording.stereo recording.format recording.available_formats recording.detected_mode recording.voice_call_stereo_supported recording.voice_call_probe_status recording.voice_call_probe_note notifications.enabled debug.enabled transcriber.enabled transcriber.output_dir transcriber.language transcriber.output_format transcriber.speaker_self_name transcriber.speaker_remote_name transcriber.whisper_path transcriber.model_path transcriber.tinydiarize_model_path transcriber.whisper_manifest_url transcriber.model_url transcriber.tinydiarize_model_url override.description"
+    keys="recording.enabled output.dir recording.min_duration recording.log_enabled recording.stereo recording.format recording.opus_kbps recording.aac_kbps recording.available_formats recording.detected_mode recording.voice_call_stereo_supported recording.voice_call_probe_status recording.voice_call_probe_note notifications.enabled debug.enabled transcriber.enabled transcriber.output_dir transcriber.language transcriber.output_format transcriber.speaker_self_name transcriber.speaker_remote_name transcriber.whisper_path transcriber.model_path transcriber.tinydiarize_model_path transcriber.whisper_manifest_url transcriber.model_url transcriber.tinydiarize_model_url override.description"
 
     for key in ${keys}; do
         if value=$(config_get "${key}" 2>/dev/null); then
@@ -226,6 +226,15 @@ cache_recording_capability_probe() {
     config_set recording.voice_call_probe_note "${probe_note:-Stereo VOICE_CALL check unavailable; assuming stereo until overridden}"
 }
 
+valid_recording_bitrate() {
+    case "$2" in ''|0*|*[!0-9]*|????*) return 1 ;; esac
+    case "$1" in
+        opus) [ "$2" -ge 6 ] && [ "$2" -le 255 ] ;;
+        aac) [ "$2" -ge 24 ] && [ "$2" -le 128 ] ;;
+        *) return 1 ;;
+    esac
+}
+
 ensure_defaults() {
     # Pick conservative defaults that keep the module inert until the user opts
     # in from the WebUI. That avoids starting call-state monitoring immediately
@@ -269,6 +278,8 @@ ensure_defaults() {
         wav|opus|aac) ;;
         *) config_set recording.format wav ;;
     esac
+    valid_recording_bitrate opus "$(config_get_or_default recording.opus_kbps '')" || config_set recording.opus_kbps 48
+    valid_recording_bitrate aac "$(config_get_or_default recording.aac_kbps '')" || config_set recording.aac_kbps 64
     if ! config_get debug.enabled >/dev/null 2>&1; then
         config_set debug.enabled 0
     fi
@@ -354,7 +365,7 @@ ensure_defaults() {
 reset_defaults() {
     # Drop the explicit config files and reapply the documented defaults so the
     # WebUI and the daemon always converge back to the same baseline values.
-    for key in recording.enabled output.dir recording.min_duration recording.log_enabled recording.stereo recording.format recording.available_formats recording.detected_mode recording.voice_call_stereo_supported recording.voice_call_probe_status recording.voice_call_probe_note notifications.enabled debug.enabled transcriber.enabled transcriber.output_dir transcriber.language transcriber.output_format transcriber.speaker_self_name transcriber.speaker_remote_name transcriber.whisper_path transcriber.model_path transcriber.tinydiarize_model_path transcriber.whisper_manifest_url transcriber.whisper_url transcriber.whisper_local_path transcriber.model_url transcriber.tinydiarize_model_url; do
+    for key in recording.enabled output.dir recording.min_duration recording.log_enabled recording.stereo recording.format recording.opus_kbps recording.aac_kbps recording.available_formats recording.detected_mode recording.voice_call_stereo_supported recording.voice_call_probe_status recording.voice_call_probe_note notifications.enabled debug.enabled transcriber.enabled transcriber.output_dir transcriber.language transcriber.output_format transcriber.speaker_self_name transcriber.speaker_remote_name transcriber.whisper_path transcriber.model_path transcriber.tinydiarize_model_path transcriber.whisper_manifest_url transcriber.whisper_url transcriber.whisper_local_path transcriber.model_url transcriber.tinydiarize_model_url; do
         config_delete "${key}"
     done
 
@@ -495,6 +506,11 @@ start_daemon() {
     notifications_enabled=$(bool_string config_is_enabled notifications.enabled 1)
     stereo_enabled=$(bool_string config_is_enabled recording.stereo 1)
     recording_format=$(config_get_or_default recording.format wav)
+    case "$recording_format" in
+        opus) recording_kbps=$(config_get_or_default recording.opus_kbps 48) ;;
+        aac) recording_kbps=$(config_get_or_default recording.aac_kbps 64) ;;
+        *) recording_kbps='' ;;
+    esac
 
     touch "${daemon_log}"
     printf '\n[%s] daemon start\n' "$(component_timestamp)" >> "${daemon_log}"
@@ -503,7 +519,7 @@ start_daemon() {
     # or PackageManager. The daemon's code lives in the helper APK under tools/.
     CLASSPATH="${helper_apk}" app_process / \
         com.chiller3.bcr.headless.HeadlessMain \
-        daemon "${mod_dir}" "${output_dir}" "${min_duration}" "${log_enabled}" "${notifications_enabled}" "${stereo_enabled}" "${recording_format}" \
+        daemon "${mod_dir}" "${output_dir}" "${min_duration}" "${log_enabled}" "${notifications_enabled}" "${stereo_enabled}" "${recording_format}" "${recording_kbps}" \
         >>"${daemon_log}" 2>&1 &
     remember_process "$pid_file" "$!" || return 1
 
@@ -900,6 +916,8 @@ print_status() {
     echo "recording.log_enabled=$(bool_string config_is_enabled recording.log_enabled 1)"
     echo "recording.stereo=$(bool_string config_is_enabled recording.stereo 1)"
     echo "recording.format=$(config_get_or_default recording.format wav)"
+    echo "recording.opus_kbps=$(config_get_or_default recording.opus_kbps 48)"
+    echo "recording.aac_kbps=$(config_get_or_default recording.aac_kbps 64)"
     echo "recording.available_formats=$(config_get_or_default recording.available_formats wav)"
     echo "recording.format_probe_failed=${format_probe_failed:-0}"
     echo "recording.detected_mode=$(config_get_or_default recording.detected_mode stereo)"

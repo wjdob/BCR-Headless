@@ -10,7 +10,16 @@ package com.chiller3.bcr.format
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import android.os.Build
 import java.io.FileDescriptor
+
+// Older Android HE-AAC encoders can produce streams that players cannot decode.
+internal fun aacProfile(sdk: Int, bitsPerChannel: UInt): Int =
+    if (sdk >= Build.VERSION_CODES.VANILLA_ICE_CREAM && bitsPerChannel < 32_000u) {
+        MediaCodecInfo.CodecProfileLevel.AACObjectHE
+    } else {
+        MediaCodecInfo.CodecProfileLevel.AACObjectLC
+    }
 
 class AacFormat : Format() {
     override val name: String = "M4A/AAC"
@@ -39,14 +48,9 @@ class AacFormat : Format() {
 
     override fun updateMediaFormat(mediaFormat: MediaFormat, param: UInt) {
         mediaFormat.apply {
-            val profile = if (param >= 32_000u) {
-                MediaCodecInfo.CodecProfileLevel.AACObjectLC
-            } else {
-                MediaCodecInfo.CodecProfileLevel.AACObjectHE
-            }
             val channelCount = getInteger(MediaFormat.KEY_CHANNEL_COUNT)
 
-            setInteger(MediaFormat.KEY_AAC_PROFILE, profile)
+            setInteger(MediaFormat.KEY_AAC_PROFILE, aacProfile(Build.VERSION.SDK_INT, param))
             setInteger(MediaFormat.KEY_BIT_RATE, param.toInt() * channelCount)
         }
     }

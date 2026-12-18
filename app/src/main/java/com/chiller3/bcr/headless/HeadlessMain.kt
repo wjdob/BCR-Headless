@@ -23,7 +23,7 @@ object HeadlessMain {
     @JvmStatic
     fun main(args: Array<String>) {
         require(args.isNotEmpty()) {
-            "Expected subcommand: daemon <module_dir> <output_dir> <min_duration> <log_enabled> <notifications_enabled> <stereo_enabled> <recording_format> | probe <module_dir> <output_dir> | open-output-dir <output_dir> | open-recording <path> | transcriber ..."
+            "Expected subcommand: daemon <module_dir> <output_dir> <min_duration> <log_enabled> <notifications_enabled> <stereo_enabled> <recording_format> [kbps_per_channel] | probe <module_dir> <output_dir> | open-output-dir <output_dir> | open-recording <path> | transcriber ..."
         }
 
         when (args[0]) {
@@ -42,7 +42,7 @@ object HeadlessMain {
 
     private fun runDaemon(args: Array<String>) {
         require(args.size >= 4) {
-            "Usage: daemon <module_dir> <output_dir> <min_duration> <log_enabled> <notifications_enabled>"
+            "Usage: daemon <module_dir> <output_dir> <min_duration> <log_enabled> <notifications_enabled> [stereo_enabled] [recording_format] [kbps_per_channel]"
         }
 
         val moduleDir = File(args[1])
@@ -67,6 +67,7 @@ object HeadlessMain {
                 notificationsEnabled = notificationsEnabled,
                 stereoEnabled = stereoEnabled,
                 recordingFormat = recordingFormat,
+                bitrate = recordingFormat.bitrateParam(args.getOrNull(8)),
             ),
         ).start()
 

@@ -1,4 +1,5 @@
 import { getSnapshot, IS_MOCK, run, runCapture, shellQuote } from "./api.js";
+import { qualities, qualityName, storageEstimate, validBitrate } from "./recording-quality.js";
 import { appState, clearDirty, markDirty, rememberSelection, rememberView } from "./state.js";
 import { badge, element, iconButton, renderIcons, requestChoice, setPending, showListState, showToast } from "./ui.js";
 
@@ -24,6 +25,7 @@ const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => [...document.querySelectorAll(selector)];
 const dateFormatter = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 const activeRefreshes = new Map();
+const bitrateDrafts = {};
 let searchTimer = null;
 
 function basename(path) {
@@ -198,7 +200,7 @@ function renderGlobalStatus() {
     const pill = $("#global-status");
     pill.replaceChildren(element("span", { className: "status-dot" }), document.createTextNode(label));
     pill.className = `status-pill status-${!enabled ? "neutral" : running ? "success" : "danger"}`;
-    $("#module-version").textContent = status["module.version"] || (IS_MOCK ? "1.3.1 mock" : "1.3.1");
+    $("#module-version").textContent = status["module.version"] || (IS_MOCK ? "1.3.2 mock" : "1.3.2");
 }
 
 function renderRecorder() {
@@ -228,12 +230,55 @@ function populateRecorderForm() {
     const radio = $(`input[name="recording-mode"][value="${currentMode(status)}"]`);
     if (radio) radio.checked = true;
     $("#recording-format").value = status["recording.format"] || "wav";
+    for (const [format, spec] of Object.entries(qualities)) {
+        const stored = status[`recording.${format}_kbps`];
+        const kbps = validBitrate(format, stored) ? Number(stored) : spec.high;
+        bitrateDrafts[format] = { preset: qualityName(format, kbps), custom: String(kbps) };
+    }
+    updateRecordingQuality();
     $("#output-dir").value = status["output.dir"] || DEFAULT_OUTPUT_DIR;
     $("#min-duration").value = status["recording.min_duration"] || "0";
     const supported = status["recording.voice_call_stereo_supported"] === "1";
     const note = status["recording.voice_call_probe_note"] || "Capability check is not available.";
     const confirmed = ["supported", "stereo_available", "mono_fallback_only"].includes(status["recording.voice_call_probe_status"]);
     $("#recording-mode-note").textContent = confirmed ? `${supported ? "Stereo detected" : "Mono fallback detected"}. ${note}` : note;
+}
+
+function updateRecordingQuality() {
+    const format = $("#recording-format").value;
+    const spec = qualities[format];
+    const draft = bitrateDrafts[format];
+    const custom = draft?.preset === "custom";
+    const input = $("#recording-bitrate");
+    $("#recording-quality-row").hidden = !spec;
+    $("#recording-bitrate-row").hidden = !custom;
+    input.disabled = !custom;
+    if (!spec || !draft) return;
+
+    const select = $("#recording-quality");
+    select.value = draft.preset;
+    for (const [key, label] of [["saver", "Storage saver"], ["balanced", "Balanced"], ["high", "High"]]) {
+        select.querySelector(`option[value="${key}"]`).textContent = `${label} (${spec[key]} kbps/channel)`;
+    }
+    input.min = spec.min;
+    input.max = spec.max;
+    if (input.value !== draft.custom) input.value = draft.custom;
+    $("#recording-bitrate-range").textContent = `${spec.min} to ${spec.max} kbps, whole numbers only.`;
+    updateRecordingSize();
+}
+
+function selectedBitrate(format) {
+    const draft = bitrateDrafts[format];
+    return draft.preset === "custom" ? draft.custom : String(qualities[format][draft.preset]);
+}
+
+function updateRecordingSize() {
+    const format = $("#recording-format").value;
+    if (!qualities[format]) return;
+    const kbps = selectedBitrate(format);
+    const stereo = $("input[name='recording-mode']:checked")?.value !== "mono";
+    $("#recording-size").textContent = validBitrate(format, kbps)
+        ? storageEstimate(kbps, stereo) : "Enter a valid bitrate to estimate storage.";
 }
 
 function updateRecordingFormats() {
@@ -582,6 +627,17 @@ async function saveChanges(button) {
         const log = $("#recording-log-enabled").checked ? "1" : "0";
         const mode = $("input[name='recording-mode']:checked")?.value === "mono" ? "0" : "1";
         const format = $("#recording-format").value || "wav";
+        for (const codec of Object.keys(qualities)) {
+            const kbps = selectedBitrate(codec);
+            if (!validBitrate(codec, kbps)) {
+                if (codec !== format) continue;
+                const spec = qualities[codec];
+                $("#recording-bitrate").focus();
+                throw new Error(`Enter a whole number from ${spec.min} to ${spec.max} kbps per channel.`);
+            }
+            const key = `recording.${codec}_kbps`;
+            if (kbps !== appState.status[key]) commands.push(`sh ./action.sh config set ${key} ${kbps}`);
+        }
         const output = $("#output-dir").value.trim() || DEFAULT_OUTPUT_DIR;
         if (!output.startsWith("/")) throw new Error("Use an absolute recording folder path, starting with /.");
         const duration = Math.max(0, Number.parseInt($("#min-duration").value || "0", 10) || 0);
@@ -649,6 +705,7 @@ async function resetRecorder(button) {
     await withPending(button, async () => {
         await run([
             "sh ./action.sh config set recording.enabled 0", "sh ./action.sh config set recording.log_enabled 1", "sh ./action.sh config set recording.stereo 1",
+            "sh ./action.sh config set recording.opus_kbps 48", "sh ./action.sh config set recording.aac_kbps 64",
             "sh ./action.sh config set recording.format wav", `sh ./action.sh config set output.dir ${shellQuote(DEFAULT_OUTPUT_DIR)}`, "sh ./action.sh config set recording.min_duration 0", "sh ./action.sh restart",
         ].join(" && "));
         appState.dirtySections.delete("recorder");
@@ -891,8 +948,24 @@ function bindEvents() {
 
     const recorderFields = ["#recording-enabled", "#recording-log-enabled", "#recording-format", "#output-dir", "#min-duration"];
     for (const selector of recorderFields) $(selector).addEventListener("input", () => markSettingsDirty("recorder"));
-    $("#recording-format").addEventListener("change", updateRecordingFormats);
-    for (const radio of $$("input[name='recording-mode']")) radio.addEventListener("change", () => markSettingsDirty("recorder"));
+    $("#recording-format").addEventListener("change", () => {
+        updateRecordingFormats();
+        updateRecordingQuality();
+    });
+    $("#recording-quality").addEventListener("change", event => {
+        bitrateDrafts[$("#recording-format").value].preset = event.target.value;
+        markSettingsDirty("recorder");
+        updateRecordingQuality();
+    });
+    $("#recording-bitrate").addEventListener("input", event => {
+        bitrateDrafts[$("#recording-format").value].custom = event.target.value;
+        markSettingsDirty("recorder");
+        updateRecordingSize();
+    });
+    for (const radio of $$("input[name='recording-mode']")) radio.addEventListener("change", () => {
+        markSettingsDirty("recorder");
+        updateRecordingSize();
+    });
     const transcriberFields = ["#transcriber-enabled", "#transcriber-output-dir", "#transcriber-language", "#transcriber-speaker-self-name", "#transcriber-speaker-remote-name", "#transcriber-output-format", "#transcriber-model-preset"];
     for (const selector of transcriberFields) $(selector).addEventListener("input", () => markSettingsDirty("transcriber"));
 

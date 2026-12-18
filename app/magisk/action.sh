@@ -355,6 +355,13 @@ case "${command}" in
                 shift 3 || true
                 value="${*}"
                 case "$key" in
+                    recording.opus_kbps|recording.aac_kbps)
+                        codec=${key#recording.}
+                        valid_recording_bitrate "${codec%_kbps}" "$value" || {
+                            echo "Invalid bitrate per channel: use 6-255 kbps for Opus or 24-128 kbps for AAC" >&2
+                            exit 1
+                        }
+                        ;;
                     output.dir|transcriber.output_dir)
                         case "$value" in /*) ;; *) echo "Use an absolute folder path" >&2; exit 1 ;; esac
                         ;;

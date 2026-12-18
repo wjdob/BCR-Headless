@@ -30,11 +30,13 @@ const recordings = Array.from({ length: 96 }, (_, index) => {
 
 const status = {
     "module.id": "bcr.headless",
-    "module.version": "1.3.1",
+    "module.version": "1.3.2",
     "recording.enabled": "1",
     "recording.log_enabled": "1",
     "recording.stereo": "1",
     "recording.format": "wav",
+    "recording.opus_kbps": "48",
+    "recording.aac_kbps": "64",
     "recording.available_formats": "wav,opus,aac",
     "recording.detected_mode": "stereo",
     "recording.voice_call_stereo_supported": "1",

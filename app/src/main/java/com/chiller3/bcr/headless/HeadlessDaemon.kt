@@ -34,6 +34,7 @@ data class HeadlessConfig(
     val notificationsEnabled: Boolean,
     val stereoEnabled: Boolean,
     val recordingFormat: HeadlessRecordingFormat,
+    val bitrate: UInt?,
 )
 
 class HeadlessDaemon(
@@ -78,6 +79,7 @@ class HeadlessDaemon(
                 "config.notifications_enabled" to config.notificationsEnabled.toString(),
                 "config.stereo_enabled" to config.stereoEnabled.toString(),
                 "config.recording_format" to config.recordingFormat.configValue,
+                "config.bitrate_per_channel" to config.bitrate?.toString(),
                 "telephony.monitor_mode" to "callback+broadcast+poll",
                 "telephony.callback_registered" to "0",
                 "telephony.receiver_registered" to "0",
@@ -303,6 +305,7 @@ class HeadlessDaemon(
             direction = direction,
             stereoEnabled = config.stereoEnabled,
             recordingFormat = config.recordingFormat,
+            bitrate = config.bitrate,
             listener = this,
         )
         session.start()

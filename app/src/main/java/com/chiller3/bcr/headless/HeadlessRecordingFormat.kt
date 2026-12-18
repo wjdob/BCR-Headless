@@ -36,6 +36,17 @@ enum class HeadlessRecordingFormat(
     ),
     ;
 
+    // A single per-channel setting must also fit a stereo Opus stream (510 kbps total).
+    internal fun bitrateParam(kbps: String?): UInt? {
+        val requested = kbps?.toIntOrNull() ?: return null
+        val valid = when (this) {
+            Wave -> false
+            Opus -> requested in 6..255
+            Aac -> requested in 24..128
+        }
+        return if (valid) requested.toUInt() * 1000u else null
+    }
+
     // Resolve the requested encoder once per call, before choosing the file extension.
     // The daemon can start before Android's media services are ready.
     fun resolve(): Pair<HeadlessRecordingFormat, Format> = try {

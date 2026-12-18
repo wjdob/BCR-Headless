@@ -133,6 +133,15 @@ assert_contains "${recorder_output}" 'recording.available_formats=wav,opus,aac'
 assert_contains "${recorder_output}" 'recording.format_probe_failed=0'
 [[ $(grep -c '^recording-capability$' "${temp_dir}/helper-calls") == 1 ]] || fail 'format refresh reopened call audio'
 [[ $(grep -c '^recording-formats$' "${temp_dir}/helper-calls") == 4 ]] || fail 'unexpected encoder probe count'
+assert_contains "$recorder_output" 'recording.opus_kbps=48'
+assert_contains "$recorder_output" 'recording.aac_kbps=64'
+sh "$runtime_module/action.sh" config set recording.opus_kbps 32 >/dev/null
+sh "$runtime_module/action.sh" config set recording.aac_kbps 24 >/dev/null
+for invalid in 'opus 5' 'opus 256' 'aac 23' 'aac 129' 'aac 24.5' 'opus auto' 'aac 000'; do
+    if sh "$runtime_module/action.sh" config set "recording.${invalid% *}_kbps" "${invalid#* }" 2>/dev/null; then
+        fail "accepted invalid bitrate $invalid"
+    fi
+done
 
 printf 'daemon.running=1\nrecorder.state=recording\nlast.result=saved\n' > "$runtime_module/.state/runtime.env"
 printf '%s 1\n' "$$" > "$runtime_module/.state/daemon.pid"
@@ -142,6 +151,8 @@ PATH="$fake_bin:$PATH" sh "$runtime_module/action.sh" status > "$recorder_output
 assert_contains "$recorder_output" 'daemon.running=0'
 assert_contains "$recorder_output" 'last.result=saved'
 assert_contains "$recorder_output" 'output.dir.writable=0'
+assert_contains "$recorder_output" 'recording.opus_kbps=32'
+assert_contains "$recorder_output" 'recording.aac_kbps=24'
 if sh "$runtime_module/action.sh" config set output.dir relative 2>/dev/null; then fail 'relative path accepted'; fi
 printf '%s' "$media_dir" > "$runtime_module/.config/output.dir"
 printf '%s' 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin' > "$runtime_module/.config/transcriber.model_url"
@@ -221,6 +232,8 @@ id=bcr.headless
 version=v1.3.0
 EOF
 printf '%s' "${user_media}" > "${current_module}/.config/output.dir"
+printf '32' > "${current_module}/.config/recording.opus_kbps"
+printf '24' > "${current_module}/.config/recording.aac_kbps"
 printf 'native-cli' > "${current_module}/tools/transcriber/whisper-cli"
 printf 'recording-history' > "${current_module}/.state/recording-log.json"
 printf 'queue-state' > "${current_module}/.state/transcriber-queue.json"
@@ -240,6 +253,8 @@ while IFS= read -r relative; do
         fail "preserved file changed: ${relative}"
 done < "${fixtures_dir}/preserved-files.txt"
 [[ ! -e "${staged_module}/.state/daemon.pid" ]] || fail 'stale daemon PID was preserved'
+assert_contains "$staged_module/.config/recording.opus_kbps" '32'
+assert_contains "$staged_module/.config/recording.aac_kbps" '24'
 [[ $(cat "${user_media}/call.wav") == 'keep recording' ]] || fail 'recording media changed during update'
 [[ $(cat "${user_media}/transcripts/call.txt") == 'keep transcript' ]] || fail 'transcript media changed during update'
 [[ -f "$staged_module/.state/transcriber.pause" ]] || fail 'lost paused state'

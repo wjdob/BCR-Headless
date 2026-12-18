@@ -5,6 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { MOCK_SCENARIO, mockRun, mockSnapshot } from "../app/magisk/webroot/mock-api.js";
+import { qualities, qualityName, storageEstimate, validBitrate } from "../app/magisk/webroot/recording-quality.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const webroot = path.join(root, "app", "magisk", "webroot");
@@ -15,6 +16,7 @@ const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map((match) => match[1]);
 assert.equal(new Set(ids).size, ids.length, "index.html contains duplicate IDs");
 for (const required of [
     "recorder-view", "library-view", "transcribe-view", "diagnostics-view",
+    "recording-quality", "recording-bitrate", "recording-size",
     "library-list", "queue-list", "component-list", "save-bar", "action-error", "choice-dialog", "preview-dialog",
 ]) {
     assert.ok(ids.includes(required), `Missing required WebUI element: ${required}`);
@@ -33,6 +35,19 @@ const formatMenu = html.match(/<select id="recording-format">([\s\S]*?)<\/select
 const formatKeys = [...formatMenu.matchAll(/<option value="([^"]+)"/g)].map((match) => match[1]);
 assert.deepEqual(formatKeys, ["wav", "opus", "aac"]);
 assert.equal(recorder.status["recording.available_formats"], formatKeys.join(","));
+for (const [format, rates] of [["opus", [12, 24, 48]], ["aac", [24, 48, 64]]]) {
+    assert.equal(Number(recorder.status[`recording.${format}_kbps`]), rates[2]);
+    assert.deepEqual(rates.map(rate => qualityName(format, rate)), ["saver", "balanced", "high"]);
+    assert.equal(qualityName(format, 44), "custom");
+    const { min, max } = qualities[format];
+    for (const rate of [min, ...rates, 44, max]) assert(validBitrate(format, String(rate)));
+    for (const rate of ["", "0", "-2", min - 1, max + 1, "2e1", "24.5", "048", "32;"]) {
+        assert(!validBitrate(format, rate));
+    }
+}
+assert(!validBitrate("wav", "24"));
+assert.equal(storageEstimate(24, true), "About 21.6 MB per hour (stereo).");
+assert.equal(storageEstimate(24, false), "About 10.8 MB per hour (mono).");
 for (const scenario of ["empty", "download", "failure", "debug"]) {
     assert.ok(fs.readFileSync(path.join(webroot, "mock-api.js"), "utf8").includes(`MOCK_SCENARIO === "${scenario}"`));
 }

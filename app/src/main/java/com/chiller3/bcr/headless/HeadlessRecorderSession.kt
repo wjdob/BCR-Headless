@@ -12,10 +12,12 @@ import android.media.MediaRecorder
 import android.system.Os
 import com.chiller3.bcr.format.Encoder
 import com.chiller3.bcr.format.Format
+import com.chiller3.bcr.format.OggPage
 import com.chiller3.bcr.output.CallDirection
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.time.Duration
 import java.time.ZonedDateTime
@@ -30,6 +32,7 @@ class HeadlessRecorderSession(
     private val stereoEnabled: Boolean,
     private val recordingFormat: HeadlessRecordingFormat,
     private val listener: Listener,
+    private val bitrate: UInt? = null,
 ) : Thread(HeadlessRecorderSession::class.java.simpleName) {
     interface Listener {
         fun onRecorderFinished(result: Result)
@@ -61,10 +64,24 @@ class HeadlessRecorderSession(
         val (selectedFormat, encoderFormat) = recordingFormat.resolve()
         val output = reserve(selectedFormat.extension)
         println("Recorder session started: output=${output.absolutePath}")
-        FileOutputStream(output).use { stream ->
-            val info = recordUntilStop(stream.fd, encoderFormat)
-            Os.fsync(stream.fd)
-            info
+        if (selectedFormat == HeadlessRecordingFormat.Opus) {
+            RandomAccessFile(output, "rw").use { file ->
+                val info = recordUntilStop(file.fd, encoderFormat)
+                file.fd.sync()
+                // Android's Ogg muxer may omit EOS. Repair only a completed capture.
+                try {
+                    OggPage.finish(file)
+                } catch (e: Exception) {
+                    System.err.println("Keeping original Opus recording: ${e.message}")
+                }
+                info
+            }
+        } else {
+            FileOutputStream(output).use { stream ->
+                val info = recordUntilStop(stream.fd, encoderFormat)
+                Os.fsync(stream.fd)
+                info
+            }
         }
     }
 
@@ -136,11 +153,28 @@ class HeadlessRecorderSession(
 
             val container = encoderFormat.getContainer(fd)
             try {
-                val mediaFormat = encoderFormat.getMediaFormat(recordingInput.channelCount, sampleRate, null)
-                val encoder = encoderFormat.getEncoder(mediaFormat, container)
+                fun startEncoder(param: UInt?): Encoder {
+                    val mediaFormat = encoderFormat.getMediaFormat(recordingInput.channelCount, sampleRate, param)
+                    val encoder = encoderFormat.getEncoder(mediaFormat, container)
+                    try {
+                        encoder.start()
+                    } catch (e: Exception) {
+                        encoder.release()
+                        throw e
+                    }
+                    return encoder
+                }
 
+                // Retry before any samples reach the muxer. A WAV fallback never takes a bitrate.
+                val requested = bitrate?.takeUnless { encoderFormat.passthrough || it == encoderFormat.paramInfo.default }
+                val encoder = try {
+                    startEncoder(requested)
+                } catch (e: Exception) {
+                    if (requested == null) throw e
+                    System.err.println("Encoder rejected $requested bps per channel; retrying default: ${e.message}")
+                    startEncoder(null)
+                }
                 try {
-                    encoder.start()
                     return encodeLoop(
                         audioRecord = audioRecord,
                         encoder = encoder,
@@ -149,8 +183,11 @@ class HeadlessRecorderSession(
                         sampleRate = sampleRate.toInt(),
                     )
                 } finally {
-                    encoder.stop()
-                    encoder.release()
+                    try {
+                        encoder.stop()
+                    } finally {
+                        encoder.release()
+                    }
                 }
             } finally {
                 container.release()
