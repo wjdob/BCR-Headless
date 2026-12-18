@@ -1,12 +1,19 @@
-# BCR Headless 1.3.0
+# BCR Headless 1.3.1
 
-- Rebuilt the WebUI around compact Recorder, Library, Transcribe, and
-  Diagnostics views with responsive desktop and mobile navigation
-- Improved large-library responsiveness, search, selection, and inline queue
-  actions
-- Simplified transcription component setup and on-demand troubleshooting
-- Preserved configuration, recordings, transcripts, queue state, logs, and
-  downloaded components across updates
+**Recording formats:** Fixed [#1](https://github.com/wjdob/BCR-Headless/issues/1).
+After updating and rebooting, open Recorder. Refresh if only WAV appears.
+Diagnostics > Run probe now reports individual encoder errors.
 
-See [`CHANGELOG.md`](./CHANGELOG.md) for the complete release notes and
-[`README.md`](./README.md) for installation and use.
+- Recorder changes wait for active calls to finish. History errors no longer
+  delete completed audio. Improved handling of consecutive calls and caller lookup.
+- Improved update preservation, queue recovery and transcript conflict handling.
+- Fixed stereo and mono component selection, model verification and removal.
+- Reduced polling work and fixed cross-page selection and stale status.
+
+**Upgrading:** Install the ZIP over the existing module and reboot. Allow
+enough space for a staged copy of downloaded components. Run Prepare Components
+if the selected model fails verification. Recording and transcription remain
+device-dependent.
+
+[Installation](https://github.com/wjdob/BCR-Headless/blob/v1.3.1/README.md) |
+[Changelog](https://github.com/wjdob/BCR-Headless/blob/v1.3.1/CHANGELOG.md)

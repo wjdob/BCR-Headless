@@ -1,9 +1,23 @@
-### Unreleased
+### Version 1.3.1
 
 - Fixed [#1](https://github.com/wjdob/BCR-Headless/issues/1): Recorder retries
   incomplete encoder checks independently of call capture. A failed boot-time
   check no longer permanently disables OGG/Opus or M4A/AAC, or resets a saved
   recording format. Diagnostics now reports individual encoder errors.
+- Separated audio finalization from optional history and notification work.
+  Recorder changes wait for idle, consecutive calls are reconciled, unknown
+  polling results are ignored, and caller lookup is limited to the session.
+- Verified critical state when staging updates. Preserved unreadable history
+  and queue files instead of replacing them with empty data.
+- Added worker ownership and atomic job claims, interruption-aware publication,
+  conflict-safe targets, queue recovery and per-recording dependency checks.
+- Fixed component profile selection, preset-specific model storage, download
+  validation, CLI checks, and safe component removal.
+- Fixed stale daemon status, relative folder hangs and rapid view switches.
+  Activity polling skips library scans. Library rows include available call
+  metadata and queue actions report skipped items across pages.
+- Validated release versions and checksums and shared contract checks across CI
+  and release workflows.
 
 ### Version 1.3.0
 

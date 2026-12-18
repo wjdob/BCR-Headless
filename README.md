@@ -81,6 +81,9 @@ runtime and WebUI:
 The default recording directory is `/sdcard/Recordings/BCRHeadless`. The
 default transcript directory is `/sdcard/Recordings/BCRHeadless/transcripts`.
 Existing configured paths and user media are preserved during module updates.
+Use absolute paths for both folders. Allow enough free space to stage the
+installed components during an upgrade. If critical state cannot be copied,
+installation stops and reports the affected item.
 
 ## WebUI
 
@@ -91,6 +94,9 @@ Existing configured paths and user media are preserved during module updates.
 The Recorder view presents daemon health, active recording state, detected
 capture support, output health, free space, and the latest recording before its
 editable settings.
+
+Saving settings during a call requests a restart after the current recording
+finishes. A pending change is shown until the recorder can safely restart.
 
 If a recording format is greyed out, refresh **Recorder** after the phone
 finishes starting. This checks the encoders without opening the call input.
@@ -106,6 +112,9 @@ WAV for that call and keeps your preference for the next one.
 The Library provides fast server-side search, transcript filtering, sorting,
 paging, persistent selection, recording actions, inline queue actions, and
 transcript preview.
+Duration and direction appear when a matching recording history entry exists.
+When adding a selection spanning multiple pages, skipped recordings stay
+selected so you can resolve conflicts.
 
 ### Transcribe
 
@@ -116,6 +125,12 @@ worker; select `Start Queue` when processing should begin. The active job and
 queue show stage, progress, elapsed time, ETA, timestamps, output target, and
 recoverable errors. Component details expand only while preparing or
 troubleshooting.
+
+The queue checks the components required by the selected files, including
+mixed mono and stereo recordings. Pause keeps the current job queued for a
+fresh start. Stop cancels the active job. A stale job is recovered after a
+worker crash without automatically starting transcription. Distinct sources
+with the same filename stem receive disambiguated transcript names.
 
 ### Diagnostics
 
@@ -136,8 +151,11 @@ when requested.
 The repository-owned `Transcriber tools` workflow builds Android CLI packages
 for supported ABIs. Its pinned Whisper.cpp source and build matrix are stored in
 `scripts/transcriber-tools.env`. Preparation reads the release manifest,
-selects the matching package, verifies available checksums, and installs only
-the chosen model set. Component sources are curated by the module.
+selects the matching package and verifies its checksum. Models are verified
+against curated SHA-256 digests before installation. Switching presets
+keeps other downloaded models available for later use. A model stored under
+the wrong name by a previous version may need to be prepared again.
+Wait for active jobs and downloads to finish before removing components.
 
 ## Shell Control
 
@@ -150,6 +168,7 @@ su -c sh /data/adb/modules/bcr.headless/action.sh restart
 su -c sh /data/adb/modules/bcr.headless/action.sh probe
 su -c sh /data/adb/modules/bcr.headless/action.sh logs
 su -c sh /data/adb/modules/bcr.headless/action.sh transcriber status
+su -c sh /data/adb/modules/bcr.headless/action.sh ui-snapshot activity
 su -c sh /data/adb/modules/bcr.headless/action.sh transcriber library 0 40 '' all newest all
 su -c sh /data/adb/modules/bcr.headless/action.sh transcriber enqueue skip /sdcard/Recordings/BCRHeadless/example.wav
 su -c sh /data/adb/modules/bcr.headless/action.sh transcriber start-worker
@@ -186,8 +205,8 @@ This rebuild uses its own version line and does not inherit the original BCR
 release numbering.
 
 - `1.0.0` is the first standalone headless release
-- `1.1.2` is the previous public release
-- `1.3.0` is the current public release
+- `1.3.0` is the previous public release
+- `1.3.1` is the current public release
 
 ## Building And Testing
 
@@ -195,7 +214,8 @@ Use JDK 21 and an Android SDK, then run:
 
 ```bash
 ./gradlew --no-daemon build zipRelease
-node scripts/test-webui.mjs
+bash scripts/check-contracts.sh
+bash scripts/verify-release.sh 1.3.1 app/build/distributions/release/BCR-Headless-1.3.1-headless.zip
 ```
 
 Open `app/magisk/webroot/index.html?mock=1` through a local HTTP server to use

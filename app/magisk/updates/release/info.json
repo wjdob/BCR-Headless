@@ -1,6 +1,6 @@
 {
-    "zipUrl": "https://github.com/wjdob/BCR-Headless/releases/download/v1.3.0/BCR-Headless-1.3.0-headless.zip",
-    "changelog": "https://github.com/wjdob/BCR-Headless/raw/v1.3.0/app/magisk/updates/release/changelog.txt",
-    "version": "1.3.0",
-    "versionCode": 1030099
+    "zipUrl": "https://github.com/wjdob/BCR-Headless/releases/download/v1.3.1/BCR-Headless-1.3.1-headless.zip",
+    "changelog": "https://github.com/wjdob/BCR-Headless/raw/v1.3.1/app/magisk/updates/release/changelog.txt",
+    "version": "1.3.1",
+    "versionCode": 1030199
 }
