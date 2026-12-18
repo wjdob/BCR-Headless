@@ -16,7 +16,6 @@ export const appState = {
     transcriber: null,
     components: {},
     recordings: { total: 0, offset: 0, limit: 40, items: [], hasMore: false },
-    recordingLog: [],
     selectedRecordings: loadSelection(),
     dirtySections: new Set(),
     latestSnapshots: new Map(),

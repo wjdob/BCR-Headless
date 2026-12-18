@@ -51,7 +51,7 @@ case "${command}" in
         echo "snapshot.view=${view}"
         echo "snapshot.generated_at=$(component_timestamp)"
         echo "@@STATUS"
-        print_status
+        if [ "$view" != activity ]; then print_status; fi
 
         case "${view}" in
             library)
@@ -62,7 +62,7 @@ case "${command}" in
                 ;;
             transcriber)
                 echo "@@TRANSCRIBER"
-                print_snapshot_transcriber_status
+                print_snapshot_transcriber_status || exit 1
                 echo "@@COMPONENTS"
                 print_transcriber_components_status
                 echo "@@RECORDINGS"
@@ -70,9 +70,9 @@ case "${command}" in
                     "${mod_dir}" "${recording_output_dir}" "${transcript_output_dir}" "${transcriber_format}" \
                     "${offset}" "${limit}" "${search}" "${transcript_filter}" "${sort_order}" "${channel_filter}"
                 ;;
-            diagnostics)
+            diagnostics|activity)
                 echo "@@TRANSCRIBER"
-                print_snapshot_transcriber_status
+                print_snapshot_transcriber_status || exit 1
                 echo "@@COMPONENTS"
                 print_transcriber_components_status
                 ;;
@@ -86,17 +86,19 @@ case "${command}" in
         echo "@@END"
         ;;
     start)
-        start_daemon
+        start_daemon || exit 1
         print_status
         ;;
     stop)
-        stop_daemon
+        request_daemon_change stop || exit 1
         print_status
         ;;
     restart|apply)
-        stop_daemon
-        start_daemon
+        request_daemon_change restart || exit 1
         print_status
+        ;;
+    restart-after-exit)
+        restart_after_exit "${2:-}"
         ;;
     probe)
         ensure_defaults
@@ -154,7 +156,7 @@ case "${command}" in
                 print_recording_log
                 ;;
             clear)
-                clear_recording_log
+                clear_recording_log || exit 1
                 print_recording_log
                 ;;
             *)
@@ -223,7 +225,8 @@ case "${command}" in
                 run_helper_foreground transcriber control "${mod_dir}" pause
                 ;;
             resume)
-                run_helper_foreground transcriber control "${mod_dir}" resume
+                config_is_enabled transcriber.enabled 0 || { echo "Transcription is disabled" >&2; exit 1; }
+                run_helper_foreground transcriber control "${mod_dir}" resume || exit 1
                 start_transcriber_worker
                 ;;
             stop)
@@ -266,11 +269,11 @@ case "${command}" in
                 refresh_transcriber_components_metadata
                 ;;
             components-reset)
-                component_status_reset
+                if ! preparation_running; then component_status_reset; fi
                 print_transcriber_components_status
                 ;;
             remove-deps)
-                remove_transcriber_dependencies
+                remove_transcriber_dependencies || exit 1
                 print_transcriber_components_status
                 ;;
             remove-component)
@@ -279,7 +282,7 @@ case "${command}" in
                     echo "Usage: $0 transcriber remove-component <whisper_cli|base_model|tinydiarize_model>" >&2
                     exit 1
                 fi
-                remove_transcriber_component "${component}"
+                remove_transcriber_component "${component}" || exit 1
                 print_transcriber_components_status
                 ;;
             open-transcript)
@@ -351,8 +354,12 @@ case "${command}" in
 
                 shift 3 || true
                 value="${*}"
-
-                config_set "${key}" "${value}"
+                case "$key" in
+                    output.dir|transcriber.output_dir)
+                        case "$value" in /*) ;; *) echo "Use an absolute folder path" >&2; exit 1 ;; esac
+                        ;;
+                esac
+                config_set "${key}" "${value}" || exit 1
                 refresh_description
                 printf '%s=%s\n' "${key}" "$(config_get_or_default "${key}" "")"
                 ;;

@@ -31,6 +31,8 @@ object HeadlessMain {
             "probe" -> runProbe(args)
             "recording-capability" -> runRecordingCapability()
             "recording-formats" -> HeadlessRecordingFormat.probe().forEach(::println)
+            "remove-assets" -> removeAssets(File(args[1]), args[2], args.getOrNull(3)?.let(::File))
+            "clear-history" -> RecordingLogStore(File(args[1], ".state/recording-log.json")).clear()
             "open-output-dir" -> runOpenOutputDir(args)
             "open-recording" -> runOpenRecording(args)
             "transcriber" -> HeadlessTranscriber.run(args.drop(1).toTypedArray())

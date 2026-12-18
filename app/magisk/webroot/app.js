@@ -46,7 +46,7 @@ function formatDate(value, fallback = "Not started") {
 }
 
 function formatElapsed(start, end = Date.now()) {
-    if (!start) return "Not started";
+    if (start == null || start === "") return "Not started";
     const started = new Date(start).getTime();
     const finished = typeof end === "number" ? end : new Date(end).getTime();
     if (!Number.isFinite(started) || !Number.isFinite(finished)) return "Unknown";
@@ -143,29 +143,34 @@ async function refreshActiveView({ forceForm = false, silent = false } = {}) {
     const view = appState.activeView;
     const filter = currentFilter();
     const requestKey = `${view}:${JSON.stringify(filter)}`;
-    if (activeRefreshes.has(requestKey)) return activeRefreshes.get(requestKey);
     const serial = ++appState.requestSerial;
     if (!silent) showInitialLoading(view);
     const refreshButton = $("#refresh-view-button");
     setPending(refreshButton, true, "Refreshing");
-    const request = getSnapshot(view, filter)
-        .then((snapshot) => {
-            if (serial !== appState.requestSerial || view !== appState.activeView) return;
-            applySnapshot(view, snapshot, forceForm);
-            appState.latestSnapshots.set(view, snapshot);
-        })
-        .catch((error) => {
-            if (!silent) showActionError(error);
-            const target = view === "library" ? $("#library-list") : view === "transcriber" ? $("#queue-list") : null;
-            if (target) showListState(target, String(error.message || error), "error");
-        })
-        .finally(() => {
-            activeRefreshes.delete(requestKey);
+    // Share only the transport promise. Each visit gets its own render generation.
+    let request = activeRefreshes.get(requestKey);
+    if (!request || forceForm) {
+        request = getSnapshot(view, filter);
+        activeRefreshes.set(requestKey, request);
+    }
+    const current = () => serial === appState.requestSerial && view === appState.activeView;
+    try {
+        const snapshot = await request;
+        if (!current()) return;
+        applySnapshot(view, snapshot, forceForm);
+        appState.latestSnapshots.set(view, snapshot);
+    } catch (error) {
+        if (!current()) return;
+        showActionError(error);
+        const target = view === "library" ? $("#library-list") : view === "transcriber" ? $("#queue-list") : null;
+        if (target) showListState(target, String(error.message || error), "error");
+    } finally {
+        if (activeRefreshes.get(requestKey) === request) activeRefreshes.delete(requestKey);
+        if (current()) {
             setPending(refreshButton, false);
             updatePolling();
-        });
-    activeRefreshes.set(requestKey, request);
-    return request;
+        }
+    }
 }
 
 function applySnapshot(view, snapshot, forceForm) {
@@ -173,7 +178,6 @@ function applySnapshot(view, snapshot, forceForm) {
     if (snapshot.transcriber) appState.transcriber = snapshot.transcriber;
     if (snapshot.components) appState.components = snapshot.components;
     if (snapshot.recordings) appState.recordings = snapshot.recordings;
-    if (snapshot.recordingLog) appState.recordingLog = snapshot.recordingLog;
     renderGlobalStatus();
     if (forceForm || !appState.dirtySections.has("recorder")) populateRecorderForm();
     if (forceForm || !appState.dirtySections.has("transcriber")) populateTranscriberForm();
@@ -194,7 +198,7 @@ function renderGlobalStatus() {
     const pill = $("#global-status");
     pill.replaceChildren(element("span", { className: "status-dot" }), document.createTextNode(label));
     pill.className = `status-pill status-${!enabled ? "neutral" : running ? "success" : "danger"}`;
-    $("#module-version").textContent = status["module.version"] || (IS_MOCK ? "1.3.0 mock" : "1.3.0");
+    $("#module-version").textContent = status["module.version"] || (IS_MOCK ? "1.3.1 mock" : "1.3.1");
 }
 
 function renderRecorder() {
@@ -202,7 +206,7 @@ function renderRecorder() {
     const running = status["daemon.running"] === "1";
     const enabled = status["recording.enabled"] === "1";
     $("#recorder-daemon-state").textContent = running ? "Running" : "Stopped";
-    $("#recorder-runtime-state").textContent = enabled ? titleCase(status["recorder.state"] || "ready") : "Disabled";
+    $("#recorder-runtime-state").textContent = status["daemon.change_pending"] === "1" ? "Changes pending" : !enabled ? "Disabled" : running ? titleCase(status["recorder.state"] || "ready") : "Stopped";
     $("#recorder-capture-state").textContent = currentMode(status) === "stereo" ? "Stereo" : "Mono fallback";
     $("#recorder-format-state").textContent = ({ wav: "WAV / PCM", opus: "OGG / Opus", aac: "M4A / AAC" })[status["recording.format"]] || String(status["recording.format"] || "WAV").toUpperCase();
     const lastPath = status["last.output"] || "";
@@ -249,9 +253,6 @@ function updateRecordingFormats() {
     }
 }
 
-function recordingLogFor(path) {
-    return appState.recordingLog.find((entry) => entry.output === path || entry.path === path) || null;
-}
 
 function makeRecordingRow(recording, { compact = false, queueAction = false } = {}) {
     const row = element("article", { className: "data-row" });
@@ -271,7 +272,6 @@ function makeRecordingRow(recording, { compact = false, queueAction = false } = 
 
     const main = element("div", { className: "row-main" });
     main.appendChild(element("div", { className: "row-title", text: recording.name }));
-    const log = recordingLogFor(recording.path);
     const meta = element("div", { className: "row-meta" });
     meta.append(
         element("span", { text: formatDate(recording.modifiedAt) }),
@@ -279,8 +279,8 @@ function makeRecordingRow(recording, { compact = false, queueAction = false } = 
     );
     if (Number(recording.audioChannels) >= 2) meta.appendChild(element("span", { text: "Stereo" }));
     else if (Number(recording.audioChannels) === 1) meta.appendChild(element("span", { text: "Mono" }));
-    if (log?.direction) meta.appendChild(element("span", { text: titleCase(log.direction) }));
-    if (Number.isFinite(Number(log?.duration))) meta.appendChild(element("span", { text: formatElapsed(0, Number(log.duration) * 1000) }));
+    if (recording.direction) meta.appendChild(element("span", { text: titleCase(recording.direction) }));
+    if (Number.isFinite(recording.durationSeconds)) meta.appendChild(element("span", { text: formatElapsed(0, recording.durationSeconds * 1000) }));
     main.appendChild(meta);
     const statuses = element("div", { className: "row-statuses" });
     statuses.appendChild(recording.selectedTranscriptExists ? badge("Transcript ready", "success") : badge("No transcript", "neutral"));
@@ -295,7 +295,7 @@ function makeRecordingRow(recording, { compact = false, queueAction = false } = 
         const alreadyQueued = appState.activeView === "transcriber" && (appState.transcriber?.queue?.jobs || []).some((job) => job.recordingPath === recording.path && ["queued", "running"].includes(job.status));
         const queue = iconButton("captions", alreadyQueued ? "Already in transcription queue" : "Add to transcription queue");
         queue.disabled = alreadyQueued || appState.status["transcriber.enabled"] !== "1";
-        queue.addEventListener("click", () => queueRecordings([recording.path], queue, { knownRecordings: [recording] }));
+        queue.addEventListener("click", () => queueRecordings([recording.path], queue));
         actions.appendChild(queue);
     }
     if (recording.selectedTranscriptExists) {
@@ -372,12 +372,15 @@ function updateModelCompatibility() {
     }
 }
 
-function renderTranscriber() {
+function renderTranscriber(refreshRecordings = true) {
     const transcriber = appState.transcriber || { dependencies: {}, queue: { jobs: [] }, runtime: {} };
     const jobs = transcriber.queue?.jobs || [];
-    const mode = currentMode();
-    const ready = mode === "stereo" ? transcriber.dependencies?.readyForStereo : transcriber.dependencies?.readyForMonoDiarization;
-    $("#transcriber-engine-state").textContent = appState.status["transcriber.enabled"] !== "1" ? "Disabled" : ready ? "Ready" : "Components needed";
+    const deps = transcriber.dependencies || {};
+    const pending = jobs.filter((job) => job.status === "queued");
+    const currentReady = currentMode() === "stereo" ? deps.readyForStereo : deps.readyForMonoDiarization;
+    const ready = pending.length ? transcriber.queueReady : currentReady;
+    const enabled = appState.status["transcriber.enabled"] === "1";
+    $("#transcriber-engine-state").textContent = !enabled ? "Disabled" : ready ? "Ready" : "Components needed";
     const counts = jobs.reduce((all, job) => ({ ...all, [job.status]: (all[job.status] || 0) + 1 }), {});
     $("#transcriber-queue-state").textContent = jobs.length ? `${counts.running || 0} active · ${counts.queued || 0} queued` : "No jobs";
     const runtime = transcriber.runtime || {};
@@ -387,14 +390,17 @@ function renderTranscriber() {
     $("#transcriber-progress").value = progress;
     $("#transcriber-progress").textContent = `${progress}%`;
     $("#transcriber-eta").textContent = formatEta(runtime.etaSeconds);
-    const running = jobs.some((job) => job.status === "running");
-    const queued = jobs.some((job) => job.status === "queued");
-    $("#start-queue-button").disabled = !queued || running || appState.status["transcriber.enabled"] !== "1" || !ready;
-    $("#pause-queue-button").disabled = !running;
-    $("#resume-queue-button").disabled = runtime.state !== "paused" && (!queued || running);
-    $("#stop-queue-button").disabled = !running && !["stopping", "resuming"].includes(runtime.state);
+    const running = transcriber.workerRunning;
+    const paused = transcriber.paused;
+    const preparing = appState.components["transcriber.components.running"] === "1";
+    const eligible = enabled && ready && pending.length && !running && !preparing;
+    $("#start-queue-button").disabled = !eligible || paused;
+    $("#pause-queue-button").disabled = !running || paused || transcriber.stopRequested;
+    $("#resume-queue-button").disabled = !eligible || !paused;
+    $("#stop-queue-button").disabled = (!running && !paused) || transcriber.stopRequested;
+    $("#prepare-components-button").disabled = Boolean(running || preparing);
     renderQueue(jobs);
-    renderTranscriberRecordings();
+    if (refreshRecordings) renderTranscriberRecordings();
     renderComponents();
 }
 
@@ -486,7 +492,12 @@ function renderTranscriberRecordings() {
 }
 
 function componentStatus(key) {
-    return appState.components[`component.${key}.status`] || "missing";
+    const reported = appState.components[`component.${key}.status`] || "missing";
+    if (appState.components["transcriber.components.running"] === "1" || reported === "failed") return reported;
+    const deps = appState.transcriber?.dependencies;
+    if (!deps) return reported;
+    const ready = { whisper_cli: deps.whisperExecutable, base_model: deps.modelExists, tinydiarize_model: deps.tinydiarizeModelExists };
+    return ready[key] ? "ready" : reported === "optional" ? "optional" : "missing";
 }
 
 function renderComponents() {
@@ -530,6 +541,7 @@ function renderComponents() {
         }
         if (status === "ready") {
             const remove = iconButton("trash-2", `Remove ${labels[key]}`, "icon-button danger");
+            remove.disabled = Boolean(appState.transcriber?.workerRunning || appState.components["transcriber.components.running"] === "1");
             remove.addEventListener("click", () => removeComponent(key, labels[key], remove));
             actions.appendChild(remove);
         }
@@ -571,6 +583,7 @@ async function saveChanges(button) {
         const mode = $("input[name='recording-mode']:checked")?.value === "mono" ? "0" : "1";
         const format = $("#recording-format").value || "wav";
         const output = $("#output-dir").value.trim() || DEFAULT_OUTPUT_DIR;
+        if (!output.startsWith("/")) throw new Error("Use an absolute recording folder path, starting with /.");
         const duration = Math.max(0, Number.parseInt($("#min-duration").value || "0", 10) || 0);
         commands.push(
             `sh ./action.sh config set recording.enabled ${enabled}`,
@@ -596,6 +609,7 @@ async function saveChanges(button) {
             commands.push("sh ./action.sh transcriber stop");
         }
         const transcriptOutput = $("#transcriber-output-dir").value.trim() || `${$("#output-dir").value.trim() || DEFAULT_OUTPUT_DIR}/transcripts`;
+        if (!transcriptOutput.startsWith("/")) throw new Error("Use an absolute transcript folder path, starting with /.");
         const selfName = $("#transcriber-speaker-self-name").value.trim() || "Speaker A";
         const remoteName = $("#transcriber-speaker-remote-name").value.trim() || "Speaker B";
         const modelUrl = $("#transcriber-model-preset").value || DEFAULT_MODEL_URL;
@@ -611,7 +625,12 @@ async function saveChanges(button) {
             `sh ./action.sh config set transcriber.tinydiarize_model_url ${shellQuote(DEFAULT_TINYDIARIZE_URL)}`,
             "sh ./action.sh transcriber components-reset",
         );
-        if (removeComponents) commands.push("sh ./action.sh transcriber remove-deps");
+        if (removeComponents) {
+            if (appState.transcriber?.workerRunning || appState.components["transcriber.components.running"] === "1") {
+                throw new Error("Wait for transcription and component preparation to finish before removing components.");
+            }
+            commands.unshift("sh ./action.sh transcriber remove-deps");
+        }
     }
     if (appState.dirtySections.has("recorder")) commands.push("sh ./action.sh restart");
     if (!commands.length) return;
@@ -639,27 +658,57 @@ async function resetRecorder(button) {
     }, "Resetting");
 }
 
-async function queueRecordings(paths, button, { knownRecordings = [], clearSelection = false } = {}) {
-    if (!paths.length) return showToast("Select at least one recording");
+async function queueRecordings(paths, button, { clearSelection = false } = {}) {
     if (appState.status["transcriber.enabled"] !== "1") {
         showActionError(new Error("Enable the transcriber before adding jobs."));
         return;
     }
-    const visible = new Map([...(appState.recordings.items || []), ...knownRecordings].map((item) => [item.path, item]));
-    let policy = "skip";
-    if (paths.some((path) => visible.get(path)?.selectedTranscriptExists)) {
-        const choice = await requestChoice({ title: "Existing transcripts", message: "Some selected recordings already have a transcript in the selected format.", actions: [{ label: "Skip existing", value: "skip" }, { label: "Overwrite", value: "overwrite", className: "text-button secondary" }, { label: "Cancel", value: "cancel", className: "text-button secondary" }] });
-        if (choice.value === "cancel") return;
-        policy = choice.value;
-    }
+    if (!paths.length) return;
     await withPending(button, async () => {
-        await run(`sh ./action.sh transcriber enqueue ${policy} ${paths.map(shellQuote).join(" ")}`);
-        if (clearSelection) {
-            for (const path of paths) appState.selectedRecordings.delete(path);
-            rememberSelection();
+        // Stay below the shell argument limit even for long, multi-page selections.
+        const batches = [];
+        for (let i = 0; i < paths.length; i += 32) batches.push(paths.slice(i, i + 32));
+        const enqueue = async (batch, policy) => JSON.parse(await run(
+            `sh ./action.sh transcriber enqueue ${policy} ${batch.map(shellQuote).join(" ")}`,
+        ));
+        const conflicts = new Set();
+        for (const batch of batches) {
+            for (const path of (await enqueue(batch, "preview")).conflicts) conflicts.add(path);
         }
-        showToast(paths.length === 1 ? "Recording added to the queue" : "Recordings added to the queue");
-        await refreshActiveView();
+        let policy = "skip";
+        if (conflicts.size) {
+            const choice = await requestChoice({
+                title: "Existing transcripts",
+                message: `${conflicts.size} selected recording(s) already have a transcript in this format.`,
+                actions: [{ label: "Skip existing", value: "skip" }, { label: "Overwrite", value: "overwrite", className: "text-button secondary" }, { label: "Cancel", value: "cancel", className: "text-button secondary" }],
+            });
+            if (!["skip", "overwrite"].includes(choice.value)) return;
+            policy = choice.value;
+        }
+        let added = 0;
+        let skipped = 0;
+        for (const batch of batches) {
+            // Overwrite consent applies only to the conflicts shown during preview.
+            const groups = policy === "skip" ? [[batch, "skip"]] : [
+                [batch.filter((path) => conflicts.has(path)), "overwrite"],
+                [batch.filter((path) => !conflicts.has(path)), "skip"],
+            ];
+            for (const [group, mode] of groups) {
+                if (!group.length) continue;
+                const result = await enqueue(group, mode);
+                added += result.queued.length;
+                skipped += result.skipped.length;
+                if (clearSelection) {
+                    for (const job of result.queued) appState.selectedRecordings.delete(job.recordingPath);
+                    rememberSelection();
+                    updateSelectionUi();
+                }
+            }
+        }
+        const message = `${added} queued, ${skipped} skipped`;
+        if (skipped) showActionError(new Error(`${message}. Check for existing transcripts, queued jobs or missing recordings.`));
+        else showToast(message);
+        await refreshActiveView({ silent: true });
     }, "Queueing");
 }
 
@@ -672,6 +721,7 @@ async function queueControl(command, id, button) {
         await run(`sh ./action.sh transcriber ${command}${id ? ` ${shellQuote(id)}` : ""}`);
         await refreshActiveView({ silent: true });
     }, "Updating");
+    if (appState.activeView === "transcriber") renderTranscriber(false);
 }
 
 async function openTranscriptPreview(path, button) {
@@ -713,6 +763,7 @@ async function prepareComponents(button) {
         showToast("Component preparation started");
         await refreshActiveView({ silent: true });
     }, "Preparing");
+    if (appState.activeView === "transcriber") renderTranscriber(false);
 }
 
 async function removeComponent(key, label, button) {
@@ -776,7 +827,7 @@ function shouldPoll() {
     if (appState.activeView !== "transcriber" || document.hidden) return false;
     const runtime = appState.transcriber?.runtime?.state || "";
     const componentsRunning = appState.components["transcriber.components.running"] === "1";
-    return componentsRunning || ["running", "resuming", "stopping"].includes(runtime);
+    return componentsRunning || appState.transcriber?.workerRunning || ["running", "resuming", "stopping"].includes(runtime);
 }
 
 function updatePolling() {
@@ -789,7 +840,19 @@ async function pollOnce() {
     appState.pollTimer = null;
     if (!shouldPoll() || appState.pollInFlight) return;
     appState.pollInFlight = true;
-    try { await refreshActiveView({ silent: true }); } finally {
+    const serial = appState.requestSerial;
+    try {
+        if (activeRefreshes.size) return;
+        const snapshot = await getSnapshot("activity");
+        if (serial !== appState.requestSerial || appState.activeView !== "transcriber" || document.hidden) return;
+        if (!snapshot.transcriber) throw new Error("Unable to read transcription status.");
+        appState.transcriber = snapshot.transcriber;
+        appState.components = snapshot.components;
+        renderTranscriber(false);
+        if (!shouldPoll()) await refreshActiveView({ silent: true });
+    } catch (error) {
+        if (serial === appState.requestSerial) showActionError(error);
+    } finally {
         appState.pollInFlight = false;
         updatePolling();
     }
@@ -857,7 +920,7 @@ function bindEvents() {
         await refreshActiveView();
     }, "Saving"));
     $("#run-probe-button").addEventListener("click", (event) => withPending(event.currentTarget, async () => { showDiagnosticResult(await run("sh ./action.sh probe") || "Probe returned no output."); }, "Probing"));
-    $("#restart-daemon-button").addEventListener("click", (event) => withPending(event.currentTarget, async () => { await run("sh ./action.sh restart"); await refreshActiveView(); showToast("Recorder daemon restarted"); }, "Restarting"));
+    $("#restart-daemon-button").addEventListener("click", (event) => withPending(event.currentTarget, async () => { await run("sh ./action.sh restart"); await refreshActiveView(); showToast("Restart requested. Active calls will finish first."); }, "Restarting"));
     $("#load-logs-button").addEventListener("click", (event) => withPending(event.currentTarget, async () => { showDiagnosticResult(await run("sh ./action.sh logs") || "No logs available."); }, "Loading"));
 
     $("#close-preview-button").addEventListener("click", () => $("#preview-dialog").close());

@@ -3,7 +3,7 @@
 # SPDX-FileCopyrightText: 2026 wjdob
 # SPDX-License-Identifier: GPL-3.0-only
 
-mod_dir=${0%/*}
+mod_dir=$(cd "${0%/*}" && pwd -P) || exit 1
 state_dir="${mod_dir}/.state"
 config_dir="${mod_dir}/.config"
 pid_file="${state_dir}/daemon.pid"
@@ -304,9 +304,6 @@ ensure_defaults() {
     if ! config_get transcriber.whisper_path >/dev/null 2>&1; then
         config_set transcriber.whisper_path "${transcriber_tools_dir}/whisper-cli"
     fi
-    if ! config_get transcriber.model_path >/dev/null 2>&1; then
-        config_set transcriber.model_path "${transcriber_tools_dir}/models/ggml-base.en.bin"
-    fi
     if ! config_get transcriber.tinydiarize_model_path >/dev/null 2>&1; then
         config_set transcriber.tinydiarize_model_path "${transcriber_tools_dir}/models/ggml-small.en-tdrz.bin"
     fi
@@ -339,6 +336,12 @@ ensure_defaults() {
             config_set transcriber.model_url "${default_model_url}"
             ;;
     esac
+    # Each curated preset owns its own file. Keep existing downloads for switching back.
+    selected_model_url=$(config_get_or_default transcriber.model_url "$default_model_url")
+    selected_model_path="$transcriber_tools_dir/models/${selected_model_url##*/}"
+    if [ "$(config_get_or_default transcriber.model_path '')" != "$selected_model_path" ]; then
+        config_set transcriber.model_path "$selected_model_path"
+    fi
     if ! config_get transcriber.tinydiarize_model_url >/dev/null 2>&1; then
         config_set transcriber.tinydiarize_model_url "${default_tinydiarize_model_url}"
     fi
@@ -367,22 +370,31 @@ runtime_get() {
     awk -F= -v target="${key}" '$1 == target { value = substr($0, length($1) + 2) } END { if (value != "") print value }' "${runtime_file}"
 }
 
+process_start() {
+    case "$1" in ''|*[!0-9]*|0) return 1 ;; esac
+    # /proc field 22 follows a parenthesized process name which may contain spaces.
+    awk '{ sub(/^.*\) /, ""); if ($1 != "Z" && $20 ~ /^[0-9]+$/) print $20 }' "/proc/$1/stat" 2>/dev/null
+}
+
+remember_process() {
+    started=$(process_start "$2")
+    [ -n "$started" ] || return 1
+    printf '%s %s\n' "$2" "$started" > "$1.tmp.$$" && mv -f "$1.tmp.$$" "$1"
+}
+
+owns_process() {
+    [ -f "$1" ] || return 1
+    read -r pid started < "$1" || return 1
+    [ -n "$started" ] && [ "$(process_start "$pid")" = "$started" ] || return 1
+    tr '\000' '\n' < "/proc/$pid/cmdline" 2>/dev/null | grep -Fxq 'com.chiller3.bcr.headless.HeadlessMain'
+}
+
 is_daemon_running() {
-    [ -f "${pid_file}" ] || return 1
-
-    pid=$(cat "${pid_file}" 2>/dev/null || true)
-    [ -n "${pid}" ] || return 1
-
-    kill -0 "${pid}" 2>/dev/null
+    owns_process "$pid_file"
 }
 
 is_transcriber_running() {
-    [ -f "${transcriber_pid_file}" ] || return 1
-
-    pid=$(cat "${transcriber_pid_file}" 2>/dev/null || true)
-    [ -n "${pid}" ] || return 1
-
-    kill -0 "${pid}" 2>/dev/null
+    owns_process "$transcriber_pid_file"
 }
 
 clear_stale_transcriber_pid() {
@@ -405,7 +417,10 @@ refresh_description() {
     enabled=$(bool_string config_is_enabled recording.enabled 0)
     running=$(bool_string is_daemon_running)
     output_dir=$(config_get_or_default output.dir "${default_output_dir}")
-    runtime_state=$(runtime_get recorder.state 2>/dev/null || true)
+    runtime_state=stopped
+    if [ "$running" = 1 ]; then
+        runtime_state=$(runtime_get recorder.state 2>/dev/null || true)
+    fi
 
     if [ -z "${runtime_state}" ]; then
         if [ "${running}" = "1" ]; then
@@ -436,22 +451,16 @@ run_helper_foreground() {
     CLASSPATH="${helper_apk}" app_process / com.chiller3.bcr.headless.HeadlessMain "${@}"
 }
 
-ensure_recording_log_exists() {
-    ensure_dirs
-
-    if [ ! -f "${recording_log_file}" ]; then
-        printf '[]\n' > "${recording_log_file}"
+print_recording_log() {
+    if [ -f "${recording_log_file}" ]; then
+        cat "${recording_log_file}"
+    else
+        printf '[]\n'
     fi
 }
 
-print_recording_log() {
-    ensure_recording_log_exists
-    cat "${recording_log_file}"
-}
-
 clear_recording_log() {
-    ensure_recording_log_exists
-    printf '[]\n' > "${recording_log_file}"
+    run_helper_foreground clear-history "$mod_dir"
 }
 
 start_daemon() {
@@ -479,6 +488,8 @@ start_daemon() {
     fi
 
     output_dir=$(config_get_or_default output.dir "${default_output_dir}")
+    case "$output_dir" in /*) ;; *) echo "Recording folder must be an absolute path" >&2; return 1 ;; esac
+    rm -f "$state_dir/daemon.restart"
     min_duration=$(config_get_or_default recording.min_duration 0)
     log_enabled=$(bool_string config_is_enabled recording.log_enabled 1)
     notifications_enabled=$(bool_string config_is_enabled notifications.enabled 1)
@@ -494,24 +505,33 @@ start_daemon() {
         com.chiller3.bcr.headless.HeadlessMain \
         daemon "${mod_dir}" "${output_dir}" "${min_duration}" "${log_enabled}" "${notifications_enabled}" "${stereo_enabled}" "${recording_format}" \
         >>"${daemon_log}" 2>&1 &
-    echo "${!}" > "${pid_file}"
+    remember_process "$pid_file" "$!" || return 1
 
     sleep 1
     clear_stale_pid
     refresh_description
 }
 
-stop_daemon() {
+request_daemon_change() {
     if is_daemon_running; then
-        pid=$(cat "${pid_file}")
-        kill "${pid}" 2>/dev/null || true
-        sleep 1
-        kill -9 "${pid}" 2>/dev/null || true
+        printf '%s\n' "$1" > "$state_dir/daemon.restart.$$" &&
+            mv -f "$state_dir/daemon.restart.$$" "$state_dir/daemon.restart"
+        return
     fi
+    if [ "$1" = restart ]; then start_daemon; fi
+}
 
-    rm -f "${pid_file}"
-    rm -f "${runtime_file}"
-    refresh_description
+restart_after_exit() {
+    attempts=0
+    while is_daemon_running; do
+        [ "$pid" = "$1" ] || return 0
+        [ "$attempts" -lt 15 ] || return 1
+        sleep 1
+        attempts=$((attempts + 1))
+    done
+    request=$(cat "$state_dir/daemon.restart" 2>/dev/null) || return 0
+    rm -f "$pid_file" "$state_dir/daemon.restart"
+    if [ "$request" = restart ]; then start_daemon; else refresh_description; fi
 }
 
 start_transcriber_worker() {
@@ -520,7 +540,8 @@ start_transcriber_worker() {
     clear_stale_transcriber_pid
 
     if ! config_is_enabled transcriber.enabled 0; then
-        return 0
+        echo "Transcription is disabled" >&2
+        return 1
     fi
 
     if is_transcriber_running; then
@@ -538,7 +559,6 @@ start_transcriber_worker() {
     notifications_enabled=$(bool_string config_is_enabled notifications.enabled 1)
     speaker_self_name=$(config_get_or_default transcriber.speaker_self_name "Speaker A")
 
-    rm -f "${transcriber_stop_file}"
     touch "${transcriber_log}"
     printf '\n[%s] transcriber worker start\n' "$(component_timestamp)" >> "${transcriber_log}"
 
@@ -546,7 +566,7 @@ start_transcriber_worker() {
         com.chiller3.bcr.headless.HeadlessMain \
         transcriber worker "${mod_dir}" "${whisper_path}" "${model_path}" "${tdrz_model_path}" "${notifications_enabled}" "${speaker_self_name}" \
         >>"${transcriber_log}" 2>&1 &
-    echo "${!}" > "${transcriber_pid_file}"
+    remember_process "$transcriber_pid_file" "$!" || return 1
 
     sleep 1
     clear_stale_transcriber_pid
@@ -602,14 +622,16 @@ component_status_reset() {
     whisper_source_kind=manifest
     whisper_source_detail="${whisper_manifest_url}"
     whisper_bytes_total="${default_whisper_size}"
-    prepare_profile=stereo
+    profile="${1:-}"
+    if [ -z "$profile" ]; then
+        if config_is_enabled recording.stereo 1; then profile=stereo; else profile=mono; fi
+    fi
     base_model_initial_status=missing
     base_model_note=""
     tdrz_model_initial_status=missing
     tdrz_model_note=""
 
-    if ! config_is_enabled recording.stereo 1; then
-        prepare_profile=mono
+    if [ "$profile" = mono ]; then
         base_model_initial_status=optional
         base_model_note="Not selected for mono fallback preparation"
     else
@@ -617,7 +639,7 @@ component_status_reset() {
         tdrz_model_note="Not selected for stereo preparation"
     fi
 
-    if [ "${prepare_profile}" = mono ]; then
+    if [ "$profile" = mono ]; then
         total_estimated=$((whisper_bytes_total + default_tinydiarize_model_size))
     else
         total_estimated=$((whisper_bytes_total + default_model_size))
@@ -630,7 +652,7 @@ transcriber.components.error=
 transcriber.components.log=${transcriber_log}
 transcriber.components.started_at=
 transcriber.components.completed_at=
-transcriber.components.profile=${prepare_profile}
+transcriber.components.profile=${profile}
 transcriber.components.total_estimated_bytes=${total_estimated}
 component.whisper_cli.label=whisper.cpp CLI package
 component.whisper_cli.status=missing
@@ -666,28 +688,27 @@ component.tinydiarize_model.url=${tdrz_model_url}
 component.tinydiarize_model.note=${tdrz_model_note}
 EOF
 
-    if [ -f "${whisper_path}" ]; then
-        if verify_whisper_cli_executable "${whisper_path}"; then
-            component_status_set component.whisper_cli.status ready
-            component_status_set component.whisper_cli.progress 100
-            component_status_set component.whisper_cli.bytes_downloaded "$(file_size_bytes "${whisper_path}")"
-        else
-            component_status_set component.whisper_cli.status failed
-            component_status_set component.whisper_cli.error "Existing whisper-cli could not execute on this device"
+    # The helper validates legacy and newly installed files on first use.
+    # Unverified files are not ready just because they exist.
+    for part in whisper_cli base_model tinydiarize_model; do
+        case "$part" in
+            whisper_cli) asset=$whisper_path ;;
+            base_model) asset=$model_path ;;
+            tinydiarize_model) asset=$tdrz_model_path ;;
+        esac
+        if [ -s "$asset" ] && [ -s "${asset%/*}/.${asset##*/}.verified" ]; then
+            component_status_set "component.$part.status" ready
+            component_status_set "component.$part.progress" 100
+            component_status_set "component.$part.bytes_downloaded" "$(file_size_bytes "$asset")"
+            component_status_set "component.$part.note" ""
         fi
-    fi
-    if [ -f "${model_path}" ]; then
-        component_status_set component.base_model.status ready
-        component_status_set component.base_model.progress 100
-        component_status_set component.base_model.bytes_downloaded "$(file_size_bytes "${model_path}")"
-        component_status_set component.base_model.note ""
-    fi
-    if [ -f "${tdrz_model_path}" ]; then
-        component_status_set component.tinydiarize_model.status ready
-        component_status_set component.tinydiarize_model.progress 100
-        component_status_set component.tinydiarize_model.bytes_downloaded "$(file_size_bytes "${tdrz_model_path}")"
-        component_status_set component.tinydiarize_model.note ""
-    fi
+    done
+}
+
+preparation_running() {
+    [ -f "$transcriber_components_pid_file" ] || return 1
+    read -r installer_pid installer_start < "$transcriber_components_pid_file" || return 1
+    [ -n "$installer_start" ] && [ "$(process_start "$installer_pid")" = "$installer_start" ]
 }
 
 print_transcriber_components_status() {
@@ -699,17 +720,7 @@ print_transcriber_components_status() {
         component_status_reset
     fi
 
-    if [ -f "${transcriber_components_pid_file}" ]; then
-        pid=$(cat "${transcriber_components_pid_file}" 2>/dev/null || true)
-        if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
-            components_running=1
-        else
-            rm -f "${transcriber_components_pid_file}"
-            components_running=0
-        fi
-    else
-        components_running=0
-    fi
+    components_running=$(bool_string preparation_running)
 
     cat "${transcriber_components_file}"
     echo "transcriber.components.running=${components_running}"
@@ -719,12 +730,9 @@ refresh_transcriber_components_metadata() {
     ensure_dirs
     ensure_defaults
 
-    if [ -f "${transcriber_components_pid_file}" ]; then
-        pid=$(cat "${transcriber_components_pid_file}" 2>/dev/null || true)
-        if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
-            print_transcriber_components_status
-            return 0
-        fi
+    if preparation_running; then
+        print_transcriber_components_status
+        return 0
     fi
 
     whisper_path=$(config_get_or_default transcriber.whisper_path "${transcriber_tools_dir}/whisper-cli")
@@ -742,7 +750,7 @@ refresh_transcriber_components_metadata() {
         "${model_path}" \
         "${model_url}" \
         "${tdrz_model_path}" \
-        "${tdrz_model_url}" >/dev/null
+        "${tdrz_model_url}" >/dev/null || return 1
 
     print_transcriber_components_status
 }
@@ -761,31 +769,8 @@ file_size_bytes() {
     wc -c < "${path}" 2>/dev/null | tr -d ' '
 }
 
-verify_whisper_cli_executable() {
-    dest="${1}"
-
-    chmod 755 "${dest}" 2>/dev/null || true
-    if [ ! -x "${dest}" ]; then
-        return 1
-    fi
-
-    help_output=$("${dest}" -h 2>&1)
-    help_result=$?
-    if [ "${help_result}" -eq 0 ] || printf '%s' "${help_output}" | grep -Eiq 'usage|whisper|options'; then
-        return 0
-    fi
-
-    help_output=$("${dest}" --help 2>&1)
-    help_result=$?
-    [ "${help_result}" -eq 0 ] || printf '%s' "${help_output}" | grep -Eiq 'usage|whisper|options'
-}
-
 install_transcriber_dependencies_foreground() {
-    ensure_dirs
-    ensure_defaults
     prepare_profile="${1:-stereo}"
-    component_status_reset
-    component_status_set transcriber.components.profile "${prepare_profile}"
     whisper_path=$(config_get_or_default transcriber.whisper_path "${transcriber_tools_dir}/whisper-cli")
     whisper_manifest_url=$(config_get_or_default transcriber.whisper_manifest_url "${default_whisper_manifest_url}")
     model_path=$(config_get_or_default transcriber.model_path "${transcriber_tools_dir}/models/ggml-base.en.bin")
@@ -804,7 +789,7 @@ install_transcriber_dependencies_foreground() {
         "${tdrz_model_url}" \
         "${prepare_profile}"; then
         component_status_set transcriber.components.state failed
-        if [ -z "$(grep '^transcriber.components.error=' "${transcriber_components_file}" 2>/dev/null || true)" ]; then
+        if ! grep -q '^transcriber\.components\.error=.' "$transcriber_components_file"; then
             component_status_set transcriber.components.error "Failed: helper prepare-components crashed"
         fi
         component_status_set transcriber.components.running 0
@@ -818,28 +803,24 @@ install_transcriber_dependencies() {
     ensure_defaults
     prepare_profile="${1:-stereo}"
 
-    if [ -f "${transcriber_components_pid_file}" ]; then
-        pid=$(cat "${transcriber_components_pid_file}" 2>/dev/null || true)
-        if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
-            echo "transcriber.components.running=1"
-            return 0
-        fi
+    case "$prepare_profile" in stereo|mono) ;; *) echo "Unknown component profile" >&2; return 1 ;; esac
+    if preparation_running || is_transcriber_running; then
+        echo "Transcription or component preparation is active" >&2
+        return 1
     fi
-
-    component_status_reset
-    component_status_set transcriber.components.profile "${prepare_profile}"
+    component_status_reset "$prepare_profile"
     component_status_set transcriber.components.state running
     component_status_set transcriber.components.running 1
     ( install_transcriber_dependencies_foreground "${prepare_profile}" ) >>"${transcriber_log}" 2>&1 &
-    echo "${!}" > "${transcriber_components_pid_file}"
+    remember_process "$transcriber_components_pid_file" "$!" || return 1
     echo "transcriber.components.started=1"
     print_transcriber_components_status
 }
 
 remove_transcriber_dependencies() {
-    rm -rf "${transcriber_tools_dir}"
-    rm -f "${transcriber_pid_file}" "${transcriber_runtime_file}" "${transcriber_stop_file}" "${transcriber_pause_file}" "${transcriber_components_file}" "${transcriber_components_pid_file}"
-    rm -rf "${state_dir}/transcriber-work"
+    if preparation_running; then echo "Preparation is active" >&2; return 1; fi
+    run_helper_foreground remove-assets "$mod_dir" all || return 1
+    rm -f "$transcriber_components_file" "$transcriber_manifest_cache"
 }
 
 remove_transcriber_component() {
@@ -861,21 +842,15 @@ remove_transcriber_component() {
             ;;
     esac
 
-    case "${target}" in
-        "${transcriber_tools_dir}"/*)
-            rm -f "${target}"
-            ;;
-        *)
-            echo "Refusing to remove a component outside the module tools directory: ${target}" >&2
-            return 1
-            ;;
-    esac
+    if preparation_running; then echo "Preparation is active" >&2; return 1; fi
+    run_helper_foreground remove-assets "$mod_dir" "$component" "$target" || return 1
     component_status_reset
     echo "removed.component=${component}"
 }
 
 path_free_bytes() {
     target="${1}"
+    case "$target" in /*) ;; *) return 1 ;; esac
 
     while [ ! -e "${target}" ] && [ "${target}" != "/" ]; do
         target=${target%/*}
@@ -887,6 +862,7 @@ path_free_bytes() {
 
 path_is_writable() {
     target="${1}"
+    case "$target" in /*) ;; *) return 1 ;; esac
 
     while [ ! -e "${target}" ] && [ "${target}" != "/" ]; do
         target=${target%/*}
@@ -953,13 +929,15 @@ print_status() {
     echo "transcriber.components.estimated_bytes=${status_component_estimate}"
     print_directory_health output.dir "${status_output_dir}"
     print_directory_health transcriber.output_dir "${status_transcriber_output_dir}"
-    echo "daemon.running=$(bool_string is_daemon_running)"
-    echo "daemon.pid=$(cat "${pid_file}" 2>/dev/null || true)"
+    running=$(bool_string is_daemon_running)
+    echo "daemon.running=$running"
+    echo "daemon.pid=$(cut -d' ' -f1 "${pid_file}" 2>/dev/null || true)"
+    echo "daemon.change_pending=$(bool_string test -f "$state_dir/daemon.restart")"
     clear_stale_transcriber_pid
     echo "transcriber.running=$(bool_string is_transcriber_running)"
-    echo "transcriber.pid=$(cat "${transcriber_pid_file}" 2>/dev/null || true)"
+    echo "transcriber.pid=$(cut -d' ' -f1 "${transcriber_pid_file}" 2>/dev/null || true)"
 
     if [ -f "${runtime_file}" ]; then
-        cat "${runtime_file}"
+        awk -v running="$running" '!/^daemon\.(running|pid)=/ && (running == 1 || /^last\./)' "$runtime_file"
     fi
 }

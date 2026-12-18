@@ -10,6 +10,12 @@ import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.io.RandomAccessFile
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.StandardCopyOption
 
 @Serializable
 data class RecordingLogEntry(
@@ -28,57 +34,74 @@ class RecordingLogStore(
     private val file: File,
 ) {
     fun ensureExists() {
-        file.parentFile?.mkdirs()
-        if (!file.exists()) {
-            file.writeText("[]\n")
+        if (missing()) {
+            withWriterLock {
+                if (missing()) save(emptyList())
+            }
         }
     }
 
-    @Synchronized
-    fun append(entry: RecordingLogEntry) {
-        ensureExists()
-
-        val entries = load().toMutableList()
-        entries.add(0, entry)
-
-        // Keep the on-device history bounded so the module does not grow
-        // without limit on long-running installs.
-        while (entries.size > MAX_ENTRIES) {
-            entries.removeAt(entries.lastIndex)
-        }
-
-        save(entries)
+    fun append(entry: RecordingLogEntry) = withWriterLock {
+        save(listOf(entry) + load().take(MAX_ENTRIES - 1))
     }
 
-    @Synchronized
-    fun clear() {
-        ensureExists()
+    fun clear() = withWriterLock {
+        load() // Never use clear as implicit recovery of an unreadable history.
         save(emptyList())
     }
 
-    @Synchronized
-    fun toJson(): String {
-        ensureExists()
-        return JSON.encodeToString(load())
+    fun toJson(): String = JSON.encodeToString(entries())
+
+    // Library metadata is optional. Only readers may degrade to an empty result.
+    internal fun entries(): List<RecordingLogEntry> = try {
+        load()
+    } catch (e: IOException) {
+        System.err.println(e.message)
+        emptyList()
     }
 
-    private fun load(): List<RecordingLogEntry> {
-        if (!file.exists()) {
-            return emptyList()
-        }
+    private fun missing() = Files.notExists(file.toPath(), LinkOption.NOFOLLOW_LINKS)
 
+    private fun load(): List<RecordingLogEntry> {
+        if (missing()) return emptyList()
         return try {
-            JSON.decodeFromString(file.readText())
-        } catch (_: Exception) {
-            emptyList()
+            JSON.decodeFromString(Files.newBufferedReader(file.toPath()).use { it.readText() })
+        } catch (e: Exception) {
+            throw IOException(
+                "Cannot read recording history at $file. Original preserved; restore a valid " +
+                    "backup or move the file aside to start new history.",
+                e,
+            )
+        }
+    }
+
+    // Coordinate separate stores in this VM as well as the shell helper process.
+    private fun withWriterLock(action: () -> Unit) = synchronized(writerLock) {
+        val parent = file.absoluteFile.parentFile!!
+        parent.mkdirs()
+        RandomAccessFile(File(parent, ".${file.name}.lock"), "rw").use { lock ->
+            lock.channel.lock().use { action() }
         }
     }
 
     private fun save(entries: List<RecordingLogEntry>) {
-        file.writeText(JSON.encodeToString(entries) + "\n")
+        val temp = File.createTempFile(".history-", ".tmp", file.absoluteFile.parentFile)
+        try {
+            FileOutputStream(temp).use { stream ->
+                stream.write((JSON.encodeToString(entries) + "\n").toByteArray())
+                stream.fd.sync()
+            }
+            Files.move(
+                temp.toPath(), file.toPath(),
+                StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING,
+            )
+        } finally {
+            temp.delete()
+        }
     }
 
     companion object {
+        private val writerLock = Any()
         private const val MAX_ENTRIES = 250
         private val JSON = Json {
             prettyPrint = true

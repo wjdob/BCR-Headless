@@ -51,81 +51,68 @@ class HeadlessRecorderSession(
         val channelCount: Int?,
     )
 
-    private var stopRequested = false
+    @Volatile private var stopRequested = false
 
     fun requestStop() {
         stopRequested = true
     }
 
-    override fun run() {
+    override fun run() = runCapture { reserve ->
+        val (selectedFormat, encoderFormat) = recordingFormat.resolve()
+        val output = reserve(selectedFormat.extension)
+        println("Recorder session started: output=${output.absolutePath}")
+        FileOutputStream(output).use { stream ->
+            val info = recordUntilStop(stream.fd, encoderFormat)
+            Os.fsync(stream.fd)
+            info
+        }
+    }
+
+    internal fun runCapture(capture: ((String) -> File) -> RecordingInfo) {
         var outputFile: File? = null
-        var startedAt: ZonedDateTime? = null
-
-        try {
-            outputDir.mkdirs()
-
-            startedAt = ZonedDateTime.now()
+        val startedAt = ZonedDateTime.now()
+        val result = try {
             val stem = buildFileStem(startedAt)
-            val (selectedFormat, encoderFormat) = recordingFormat.resolve()
-            outputFile = reserveOutputFile(stem, selectedFormat.extension)
-            println("Recorder session started: output=${outputFile.absolutePath}")
-
-            val info = FileOutputStream(outputFile).use { stream ->
-                val recordingInfo = recordUntilStop(stream.fd, encoderFormat)
-                Os.fsync(stream.fd)
-                recordingInfo
+            val info = capture { extension ->
+                reserveOutputFile(stem, extension).also { outputFile = it }
             }
-
-            if (info.durationSecsEncoded < minDurationSeconds) {
+            val discard = info.durationSecsEncoded < minDurationSeconds
+            if (discard) {
                 println(
                     "Discarding recording because duration ${info.durationSecsEncoded}s " +
                         "is below minimum ${minDurationSeconds}s",
                 )
-                outputFile.delete()
-                listener.onRecorderFinished(
-                    Result(
-                        status = Status.DiscardedTooShort,
-                        outputFile = null,
-                        durationSeconds = info.durationSecsEncoded,
-                        error = null,
-                        startedAt = startedAt,
-                        direction = direction,
-                        channelCount = info.channelCount,
-                    ),
-                )
-                return
+                outputFile?.delete()
             }
-
-            println(
-                "Recorder session succeeded: duration=${info.durationSecsEncoded}s",
-            )
-            listener.onRecorderFinished(
-                Result(
-                    status = Status.Succeeded,
-                    outputFile = outputFile,
-                    durationSeconds = info.durationSecsEncoded,
-                    error = null,
-                    startedAt = startedAt,
-                    direction = direction,
-                    channelCount = info.channelCount,
-                ),
+            Result(
+                status = if (discard) Status.DiscardedTooShort else Status.Succeeded,
+                outputFile = if (discard) null else outputFile,
+                durationSeconds = info.durationSecsEncoded,
+                error = null,
+                startedAt = startedAt,
+                direction = direction,
+                channelCount = info.channelCount,
             )
         } catch (e: Exception) {
             System.err.println("Recorder session failed")
             e.printStackTrace()
             outputFile?.delete()
-
-            listener.onRecorderFinished(
-                Result(
-                    status = Status.Failed,
-                    outputFile = null,
-                    durationSeconds = null,
-                    error = e.localizedMessage ?: e.javaClass.simpleName,
-                    startedAt = startedAt,
-                    direction = direction,
-                    channelCount = null,
-                ),
+            Result(
+                status = Status.Failed,
+                outputFile = null,
+                durationSeconds = null,
+                error = e.localizedMessage ?: e.javaClass.simpleName,
+                startedAt = startedAt,
+                direction = direction,
+                channelCount = null,
             )
+        }
+
+        // The audio is committed. A listener failure must never re-enter capture cleanup.
+        try {
+            listener.onRecorderFinished(result)
+        } catch (e: Exception) {
+            System.err.println("Recorder completion callback failed: ${e.message}")
         }
     }
 
@@ -378,7 +365,7 @@ class HeadlessRecorderSession(
         }
     }
 
-    private data class RecordingInfo(
+    internal data class RecordingInfo(
         val wallDurationNanos: Long,
         val framesTotal: Long,
         val framesEncoded: Long,

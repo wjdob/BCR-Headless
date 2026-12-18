@@ -12,7 +12,6 @@ import java.io.FileInputStream
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
-import java.security.MessageDigest
 import java.time.Instant
 import java.util.LinkedHashMap
 import java.util.Locale
@@ -56,7 +55,7 @@ object HeadlessTranscriberComponents {
             prepareProfile = prepareProfile,
         )
 
-        installer.run()
+        withComponentLock(moduleDir) { installer.run() }
     }
 
     fun runRefreshMetadata(args: Array<String>) {
@@ -81,7 +80,7 @@ object HeadlessTranscriberComponents {
             tinydiarizeModelUrl = tinydiarizeModelUrl,
         )
 
-        installer.refreshMetadataOnly()
+        withComponentLock(moduleDir) { installer.refreshMetadataOnly() }
     }
 
     private class ComponentInstaller(
@@ -216,10 +215,10 @@ object HeadlessTranscriberComponents {
                 sourceDetail = tinydiarizeModelUrl,
             )
 
-            if (currentProfile == PREPARE_PROFILE_MONO && !modelPath.isFile) {
+            if (currentProfile == PREPARE_PROFILE_MONO && !validInstalledModel(modelPath)) {
                 markDeferred("base_model", "Not downloaded for mono fallback preparation")
             }
-            if (currentProfile != PREPARE_PROFILE_MONO && !tinydiarizeModelPath.isFile) {
+            if (currentProfile != PREPARE_PROFILE_MONO && !validInstalledModel(tinydiarizeModelPath)) {
                 markDeferred("tinydiarize_model", "Not downloaded for stereo preparation")
             }
             val totalEstimated = whisperEstimated + if (currentProfile == PREPARE_PROFILE_MONO) {
@@ -258,6 +257,8 @@ object HeadlessTranscriberComponents {
         }
 
         private fun markDeferred(componentKey: String, note: String) {
+            val existing = if (componentKey == "base_model") modelPath else tinydiarizeModelPath
+            if (validInstalledModel(existing)) return markReady(componentKey, existing)
             status.setAll(
                 mapOf(
                     "component.$componentKey.status" to "optional",
@@ -274,7 +275,7 @@ object HeadlessTranscriberComponents {
             status.set("component.whisper_cli.manifest_url", whisperManifestUrl)
             status.set("component.whisper_cli.path", whisperPath.absolutePath)
 
-            if (whisperPath.isFile && verifyWhisperExecutable(whisperPath, throwOnFailure = false)) {
+            if (validInstalledCli(whisperPath)) {
                 markReady("whisper_cli", whisperPath)
                 return 0L
             }
@@ -317,7 +318,7 @@ object HeadlessTranscriberComponents {
             status.set("component.$componentKey.source_detail", sourceDetail)
             status.set("component.$componentKey.url", sourceUrl)
 
-            if (destination.isFile) {
+            if (validInstalledModel(destination)) {
                 markReady(componentKey, destination)
                 return 0L
             }
@@ -341,6 +342,7 @@ object HeadlessTranscriberComponents {
         }
 
         private fun installWhisperCli() {
+            if (validInstalledCli(whisperPath)) return markReady("whisper_cli", whisperPath)
             val abi = detectAndroidAbi()
             status.set("component.whisper_cli.abi", abi)
             status.set("component.whisper_cli.manifest_url", whisperManifestUrl)
@@ -377,7 +379,7 @@ object HeadlessTranscriberComponents {
                 else -> throw IOException("Unsupported whisper source kind: ${source.kind}")
             }
 
-            verifyWhisperExecutable(whisperPath)
+            check(validInstalledCli(whisperPath)) { "Installed whisper-cli failed verification" }
         }
 
         private fun resolveWhisperSource(abi: String): WhisperSource {
@@ -423,14 +425,10 @@ object HeadlessTranscriberComponents {
                 throw IOException("No download source configured")
             }
 
-            if (componentKey != "whisper_cli" && destination.isFile) {
+            val model = if (extractor == null) modelPins.getValue(sourceUrl.substringAfterLast('/')) else null
+            require(model == null || destination.name == sourceUrl.substringAfterLast('/'))
+            if (if (model != null) validInstalledModel(destination) else validInstalledCli(destination)) {
                 markReady(componentKey, destination)
-                logger.log("$label already present at ${destination.absolutePath}")
-                return
-            }
-            if (componentKey == "whisper_cli" && destination.isFile && verifyWhisperExecutable(destination, throwOnFailure = false)) {
-                markReady(componentKey, destination)
-                logger.log("$label already present at ${destination.absolutePath}")
                 return
             }
 
@@ -450,35 +448,26 @@ object HeadlessTranscriberComponents {
             status.set("component.$componentKey.error", "")
             logger.log("downloading $label from $sourceUrl")
 
-            val downloadResult = downloadToFile(
-                componentKey = componentKey,
-                url = sourceUrl,
-                destination = tmp,
-            )
-
-            if (!expectedSha256.isNullOrBlank()) {
+            try {
+                val digest = model?.sha256 ?: expectedSha256 ?: throw IOException("Missing package checksum")
+                val download = downloadToFile(componentKey, sourceUrl, tmp)
                 status.set("component.$componentKey.status", "verifying")
-                val actual = sha256Hex(tmp)
-                if (!actual.equals(expectedSha256, ignoreCase = true)) {
-                    tmp.delete()
-                    throw IOException("SHA-256 verification failed: expected ${expectedSha256.lowercase(Locale.ROOT)}, got $actual")
+                if (model != null && download.bytesDownloaded != model.bytes) throw IOException("Unexpected model size")
+                if (!sha256Hex(tmp).equals(digest, ignoreCase = true)) throw IOException("SHA-256 verification failed")
+
+                if (extractor != null) {
+                    extractor(tmp, prepared)
+                    verifyWhisperExecutable(prepared)
+                    publishAsset(prepared, destination)
+                } else {
+                    publishAsset(tmp, destination)
                 }
-            }
-
-            if (extractor != null) {
-                extractor(tmp, prepared)
+                markReady(componentKey, destination)
+                logger.log("$label ready at ${destination.absolutePath}")
+            } finally {
                 tmp.delete()
-                prepared.renameTo(destination)
-            } else {
-                tmp.renameTo(destination)
+                prepared.delete()
             }
-
-            if (componentKey == "whisper_cli") {
-                destination.setExecutable(true, false)
-            }
-
-            markReady(componentKey, destination, bytesDownloadedOverride = downloadResult.bytesDownloaded)
-            logger.log("$label ready at ${destination.absolutePath}")
         }
 
         private fun markReady(componentKey: String, destination: File, bytesDownloadedOverride: Long? = null) {
@@ -566,6 +555,9 @@ object HeadlessTranscriberComponents {
                     }
                 }
 
+                if (downloaded == 0L || (length != null && downloaded != length)) {
+                    throw IOException("Incomplete download: received $downloaded bytes, expected ${length ?: "non-empty file"}")
+                }
                 updateProgress(componentKey, downloaded, length ?: downloaded)
                 DownloadResult(bytesDownloaded = downloaded, bytesTotal = length ?: downloaded)
             }
@@ -667,48 +659,14 @@ object HeadlessTranscriberComponents {
             throw IOException("Downloaded package did not contain whisper-cli")
         }
 
-        private fun sha256Hex(file: File): String {
-            val digest = MessageDigest.getInstance("SHA-256")
-            file.inputStream().buffered().use { input ->
-                val buffer = ByteArray(COPY_BUFFER_SIZE)
-                while (true) {
-                    val read = input.read(buffer)
-                    if (read < 0) {
-                        break
-                    }
-                    digest.update(buffer, 0, read)
-                }
+        private fun verifyWhisperExecutable(file: File) {
+            if (!file.setExecutable(true, true) || !file.canExecute()) {
+                throw IOException("whisper-cli is not executable on this device")
             }
-            return digest.digest().joinToString("") { "%02x".format(it) }
-        }
-
-        private fun verifyWhisperExecutable(file: File, throwOnFailure: Boolean = true): Boolean {
-            file.setExecutable(true, false)
-            if (!file.isFile || !file.canExecute()) {
-                if (throwOnFailure) {
-                    throw IOException("whisper-cli is not executable on this device")
-                }
-                return false
+            val result = ShellCommandRunner.run(file.absolutePath, "-h", timeoutMs = 15_000)
+            if (!validHelp(result)) {
+                throw IOException("whisper-cli check failed (${result.exitCode}): ${result.stderr.take(200)}")
             }
-
-            val helpResult = ShellCommandRunner.run(file.absolutePath, "-h", timeoutMs = 15_000)
-            val combined = buildString {
-                append(helpResult.stdout)
-                append('\n')
-                append(helpResult.stderr)
-            }
-            val looksValid = helpResult.exitCode == 0 || Regex("usage|whisper|options", RegexOption.IGNORE_CASE).containsMatchIn(combined)
-            if (!looksValid) {
-                if (throwOnFailure) {
-                    throw IOException(
-                        "Downloaded whisper-cli could not execute on this device: " +
-                            combined.replace(Regex("\\s+"), " ").trim().take(240),
-                    )
-                }
-                return false
-            }
-
-            return true
         }
 
         private fun hasFailedComponent(): Boolean = listOf(

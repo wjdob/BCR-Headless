@@ -42,6 +42,7 @@ cat > "${fake_bin}/app_process" <<EOF
 printf '%s\n' "\$3" >> "${temp_dir}/helper-calls"
 case " \$* " in
     *" transcriber status "*) cat "${fixtures_dir}/transcriber-status.json" ;;
+    *" remove-assets "*) exit 1 ;;
     *" transcriber library "*) cat "${fixtures_dir}/library-page.json" ;;
     *" recording-capability "*)
         printf '%s\n' \
@@ -87,6 +88,9 @@ media_dir="${temp_dir}/media"
 prepare_module "${runtime_module}"
 PATH="${fake_bin}:${PATH}" sh "${runtime_module}/post-fs-data.sh"
 [[ ! -s "${temp_dir}/helper-calls" ]] || fail 'post-fs-data launched an Android helper before Zygote'
+history=$(PATH="${fake_bin}:${PATH}" sh "${runtime_module}/action.sh" recording-log list)
+[[ "$history" == '[]' ]] || fail 'missing history did not produce an empty list'
+[[ ! -e "${runtime_module}/.state/recording-log.json" ]] || fail 'history read wrote a file'
 mkdir -p "${media_dir}/transcripts"
 printf '%s' "${media_dir}" > "${runtime_module}/.config/output.dir"
 printf '%s' "${media_dir}/transcripts" > "${runtime_module}/.config/transcriber.output_dir"
@@ -129,6 +133,40 @@ assert_contains "${recorder_output}" 'recording.available_formats=wav,opus,aac'
 assert_contains "${recorder_output}" 'recording.format_probe_failed=0'
 [[ $(grep -c '^recording-capability$' "${temp_dir}/helper-calls") == 1 ]] || fail 'format refresh reopened call audio'
 [[ $(grep -c '^recording-formats$' "${temp_dir}/helper-calls") == 4 ]] || fail 'unexpected encoder probe count'
+
+printf 'daemon.running=1\nrecorder.state=recording\nlast.result=saved\n' > "$runtime_module/.state/runtime.env"
+printf '%s 1\n' "$$" > "$runtime_module/.state/daemon.pid"
+printf 'MissingRelativePath' > "$runtime_module/.config/output.dir"
+PATH="$fake_bin:$PATH" sh "$runtime_module/action.sh" status > "$recorder_output"
+[[ $(grep -c '^daemon.running=' "$recorder_output") == 1 ]] || fail 'duplicate daemon state'
+assert_contains "$recorder_output" 'daemon.running=0'
+assert_contains "$recorder_output" 'last.result=saved'
+assert_contains "$recorder_output" 'output.dir.writable=0'
+if sh "$runtime_module/action.sh" config set output.dir relative 2>/dev/null; then fail 'relative path accepted'; fi
+printf '%s' "$media_dir" > "$runtime_module/.config/output.dir"
+printf '%s' 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin' > "$runtime_module/.config/transcriber.model_url"
+PATH="$fake_bin:$PATH" sh "$runtime_module/action.sh" ui-snapshot activity > "$recorder_output"
+assert_contains "$recorder_output" '@@TRANSCRIBER'
+if grep -q '^@@RECORDINGS' "$recorder_output"; then fail 'poll queried library'; fi
+assert_contains "$runtime_module/.config/transcriber.model_path" '/models/ggml-small.bin'
+if (cd "$runtime_module" && PATH="$fake_bin:$PATH" sh ./action.sh transcriber remove-component base_model 2>/dev/null); then
+    fail 'removal helper failure masked by status'
+fi
+(
+    cd "$runtime_module"
+    BASH_ARGV0=./action.sh
+    . ./module_common.sh
+    run_helper_foreground() { printf '%s\n' "${!#}"; }
+    for mode in 0 1; do
+        config_set recording.stereo "$mode"
+        for requested in stereo mono; do
+            prepare_profile=$requested
+            component_status_reset "$requested"
+            assert_contains "$transcriber_components_file" "transcriber.components.profile=$requested"
+            [[ $(install_transcriber_dependencies_foreground "$prepare_profile") == "$requested" ]] || fail 'profile overridden'
+        done
+    done
+)
 
 while IFS= read -r expected; do
     assert_contains "${snapshot_output}" "${expected}"
@@ -186,6 +224,7 @@ printf '%s' "${user_media}" > "${current_module}/.config/output.dir"
 printf 'native-cli' > "${current_module}/tools/transcriber/whisper-cli"
 printf 'recording-history' > "${current_module}/.state/recording-log.json"
 printf 'queue-state' > "${current_module}/.state/transcriber-queue.json"
+printf '1' > "${current_module}/.state/transcriber.pause"
 printf 'runtime-state' > "${current_module}/.state/transcriber-runtime.json"
 printf 'component-state' > "${current_module}/.state/transcriber-components.env"
 printf 'manifest-state' > "${current_module}/.state/transcriber-tools.env"
@@ -203,5 +242,12 @@ done < "${fixtures_dir}/preserved-files.txt"
 [[ ! -e "${staged_module}/.state/daemon.pid" ]] || fail 'stale daemon PID was preserved'
 [[ $(cat "${user_media}/call.wav") == 'keep recording' ]] || fail 'recording media changed during update'
 [[ $(cat "${user_media}/transcripts/call.txt") == 'keep transcript' ]] || fail 'transcript media changed during update'
+[[ -f "$staged_module/.state/transcriber.pause" ]] || fail 'lost paused state'
+mkdir -p "$temp_dir/copy-failure"
+printf '#!/bin/sh\nexit 1\n' > "$temp_dir/copy-failure/cp"
+chmod +x "$temp_dir/copy-failure/cp"
+if PATH="$temp_dir/copy-failure:$PATH" MODPATH="$staged_module" BCR_MODULES_DIR="$modules_root" sh "$staged_module/customize.sh" 2>/dev/null; then
+    fail 'update continued after failed configuration copy'
+fi
 
 printf 'Shell contract checks passed\n'

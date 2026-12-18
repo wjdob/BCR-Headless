@@ -23,12 +23,14 @@ const recordings = Array.from({ length: 96 }, (_, index) => {
         selectedTranscriptPath: `${transcriptDir}/${name.replace(/\.wav$/i, ".txt")}`,
         selectedTranscriptExists: transcriptExists,
         audioFormat: "wav",
+        direction: index % 2 ? "outgoing" : "incoming",
+        durationSeconds: 34 + index * 8,
     };
 });
 
 const status = {
     "module.id": "bcr.headless",
-    "module.version": "1.3.0",
+    "module.version": "1.3.1",
     "recording.enabled": "1",
     "recording.log_enabled": "1",
     "recording.stereo": "1",
@@ -236,25 +238,21 @@ export async function mockSnapshot(view, params) {
     return {
         meta: { "snapshot.view": view, "snapshot.generated_at": new Date().toISOString() },
         status: { ...status },
-        recordingLog: (MOCK_SCENARIO === "empty" ? [] : recordings.slice(0, 16)).map((item, index) => ({
-            timestamp: item.modifiedAt,
-            output: item.path,
-            duration: 34 + index * 8,
-            direction: index % 2 ? "outgoing" : "incoming",
-            channels: item.audioChannels,
-            result: "saved",
-        })),
-        transcriber: view === "transcriber" || view === "diagnostics" ? {
+        transcriber: ["transcriber", "diagnostics", "activity"].includes(view) ? {
+            workerRunning: runtime.state === "running",
+            queueReady: queue.filter((job) => job.status === "queued").every((job) =>
+                components["component.whisper_cli.status"] === "ready" &&
+                components[job.audioChannels === 1 ? "component.tinydiarize_model.status" : "component.base_model.status"] === "ready"),
             dependencies: {
-                whisperPath: components["component.whisper_cli.path"], whisperExists: true, whisperExecutable: true,
-                modelPath: components["component.base_model.path"], modelExists: true,
-                tinydiarizeModelPath: components["component.tinydiarize_model.path"], tinydiarizeModelExists: true,
+                whisperPath: components["component.whisper_cli.path"], whisperExists: true, whisperExecutable: components["component.whisper_cli.status"] === "ready",
+                modelPath: components["component.base_model.path"], modelExists: components["component.base_model.status"] === "ready",
+                tinydiarizeModelPath: components["component.tinydiarize_model.path"], tinydiarizeModelExists: components["component.tinydiarize_model.status"] === "ready",
                 readyForStereo: components["component.whisper_cli.status"] === "ready" && components["component.base_model.status"] === "ready",
                 readyForMonoDiarization: components["component.whisper_cli.status"] === "ready" && components["component.tinydiarize_model.status"] === "ready",
             },
             outputDir, transcriptDir, queue: { jobs: queue.map((job) => ({ ...job })) }, runtime: { ...runtime }, paused: runtime.state === "paused", stopRequested: runtime.state === "stopping",
         } : null,
-        components: view === "transcriber" || view === "diagnostics" ? { ...components } : {},
+        components: ["transcriber", "diagnostics", "activity"].includes(view) ? { ...components } : {},
         recordings: view === "library" || view === "transcriber" ? recordingPage(params) : null,
         raw: "Mock snapshot",
     };
@@ -273,9 +271,17 @@ export async function mockRun(command) {
     }
     if (command.includes("transcriber enqueue")) {
         const paths = [...command.matchAll(/'([^']+\.(?:wav|m4a|ogg|opus|aac))'/gi)].map((match) => match[1]);
+        const conflicts = paths.filter((path) => recordings.find((item) => item.path === path)?.selectedTranscriptExists);
+        const skipped = [];
+        const before = queue.length;
+        if (command.includes(" enqueue preview ")) return JSON.stringify({ queued: [], conflicts, skipped, cancelled: false });
         for (const path of paths) {
             const source = recordings.find((item) => item.path === path);
-            if (!source || queue.some((job) => job.recordingPath === path && ["queued", "running"].includes(job.status))) continue;
+            if (!source || (conflicts.includes(path) && command.includes(" skip ")) ||
+                    queue.some((job) => job.recordingPath === path && ["queued", "running"].includes(job.status))) {
+                skipped.push(path);
+                continue;
+            }
             queue.push({
                 id: `mock-${Date.now()}-${queue.length}`, recordingPath: path, transcriptPath: source.selectedTranscriptPath,
                 language: status["transcriber.language"], speakerSelfName: status["transcriber.speaker_self_name"], speakerRemoteName: status["transcriber.speaker_remote_name"],
@@ -283,7 +289,7 @@ export async function mockRun(command) {
                 createdAt: new Date().toISOString(), startedAt: null, completedAt: null, error: null, audioChannels: source.audioChannels, diarizationMode: null,
             });
         }
-        return "queued=1";
+        return JSON.stringify({ queued: queue.slice(before), conflicts, skipped, cancelled: false });
     }
     if (command.includes("transcriber start-worker") || command.includes("transcriber resume")) {
         const next = queue.find((job) => job.status === "queued");

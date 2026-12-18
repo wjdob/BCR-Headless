@@ -21,6 +21,10 @@ import android.telephony.TelephonyManager
 import androidx.annotation.RequiresApi
 import com.chiller3.bcr.output.CallDirection
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.concurrent.Executors
+import kotlin.system.exitProcess
 
 data class HeadlessConfig(
     val moduleDir: File,
@@ -43,11 +47,13 @@ class HeadlessDaemon(
     private val telecomManager = context.getSystemService(TelecomManager::class.java)
     private val notifier = HeadlessNotifier(config.notificationsEnabled)
 
-    private var previousCallState = TelephonyManager.CALL_STATE_IDLE
-    private var recorder: HeadlessRecorderSession? = null
-    private var lastPollState = TelephonyManager.CALL_STATE_IDLE
+    private val completion = Executors.newSingleThreadExecutor()
+    private val lifecycle = RecorderLifecycle(
+        ::startRecorder, File(stateDir, "daemon.restart"), ::handoffRestart,
+    )
+    @Volatile private var observationVersion = 0L
+    private var lastPollState: Int? = null
     private var lastPollSource = "poll_uninitialized"
-    private var lastKnownCallNumberRaw: String? = null
 
     private var modernListener: HeadlessCallStateCallback? = null
     private var legacyListener: HeadlessLegacyCallStateListener? = null
@@ -57,7 +63,7 @@ class HeadlessDaemon(
     fun start() {
         stateDir.mkdirs()
         config.outputDir.mkdirs()
-        recordingLogStore.ensureExists()
+        if (config.logEnabled) bestEffort("initialize history") { recordingLogStore.ensureExists() }
 
         // Keep runtime state explicit so UAT can distinguish "daemon is alive"
         // from "daemon can actually observe call state on this ROM".
@@ -131,8 +137,8 @@ class HeadlessDaemon(
                 telephonyManager.registerTelephonyCallback(context.mainExecutor, listener)
             } else {
                 @Suppress("DEPRECATION")
-                val listener = HeadlessLegacyCallStateListener { state ->
-                    onCallStateChanged(state, "phone_state_listener")
+                val listener = HeadlessLegacyCallStateListener { state, number ->
+                    onCallStateChanged(state, "phone_state_listener", number)
                 }
                 legacyListener = listener
                 @Suppress("DEPRECATION")
@@ -157,11 +163,6 @@ class HeadlessDaemon(
 
     private fun onPhoneStateBroadcast(intent: Intent) {
         val state = intent.getStringExtra(TelephonyManager.EXTRA_STATE) ?: return
-        intent.getStringExtra(TelephonyManager.EXTRA_INCOMING_NUMBER)
-            ?.trim()
-            ?.takeIf { it.isNotEmpty() }
-            ?.let { lastKnownCallNumberRaw = it }
-
         val mapped = when (state) {
             TelephonyManager.EXTRA_STATE_RINGING -> TelephonyManager.CALL_STATE_RINGING
             TelephonyManager.EXTRA_STATE_OFFHOOK -> TelephonyManager.CALL_STATE_OFFHOOK
@@ -169,7 +170,9 @@ class HeadlessDaemon(
             else -> return
         }
 
-        onCallStateChanged(mapped, "phone_state_broadcast")
+        onCallStateChanged(
+            mapped, "phone_state_broadcast", intent.getStringExtra(TelephonyManager.EXTRA_INCOMING_NUMBER),
+        )
     }
 
     private fun startPollingFallback() {
@@ -180,6 +183,7 @@ class HeadlessDaemon(
 
                 while (!Thread.currentThread().isInterrupted) {
                     try {
+                        val version = observationVersion
                         val sample = pollCurrentState()
 
                         if (sample.state != lastPollState || sample.source != lastPollSource) {
@@ -187,13 +191,13 @@ class HeadlessDaemon(
                             lastPollSource = sample.source
                             statusWriter.update(
                                 mapOf(
-                                    "telephony.poll_state" to serializeCallState(sample.state),
+                                    "telephony.poll_state" to (sample.state?.let(::serializeCallState) ?: "unknown"),
                                     "telephony.poll_source" to sample.source,
                                 ),
                             )
                         }
 
-                        onCallStateChanged(sample.state, sample.source)
+                        onCallStateChanged(sample.state, sample.source, pollVersion = version)
                     } catch (e: Exception) {
                         statusWriter.update(
                             mapOf(
@@ -204,6 +208,7 @@ class HeadlessDaemon(
                         e.printStackTrace()
                     }
 
+                    lifecycle.checkRestart()
                     Thread.sleep(POLL_INTERVAL_MS)
                 }
             },
@@ -243,7 +248,7 @@ class HeadlessDaemon(
                     )
         ) {
             try {
-                telecomManager?.isInCall == true
+                telecomManager?.isInCall
             } catch (e: Exception) {
                 statusWriter.update(
                     mapOf(
@@ -251,86 +256,47 @@ class HeadlessDaemon(
                             (e.localizedMessage ?: e.javaClass.simpleName),
                     ),
                 )
-                false
+                null
             }
         } else {
-            false
+            null
         }
 
-        if (telecomInCall) {
-            return PolledState(TelephonyManager.CALL_STATE_OFFHOOK, "telecom_manager_poll")
-        }
-
-        return PolledState(telephonyState ?: TelephonyManager.CALL_STATE_IDLE, "telephony_manager_poll")
+        val state = polledCallState(telephonyState, telecomInCall)
+        return PolledState(
+            state,
+            when {
+                state == null -> "unavailable"
+                telecomInCall == true || telephonyState == null -> "telecom_manager_poll"
+                else -> "telephony_manager_poll"
+            },
+        )
     }
 
-    private fun onCallStateChanged(state: Int, source: String) {
-        val previous = previousCallState
-
-        if (state == previous) {
-            statusWriter.update(mapOf("telephony.last_source" to source))
-            return
-        }
-
-        previousCallState = state
-        println("Call state changed: ${serializeCallState(previous)} -> ${serializeCallState(state)} via ${source}")
-
-        when (state) {
-            TelephonyManager.CALL_STATE_RINGING -> {
-                captureActiveCallNumber()
-                statusWriter.update(
-                    mapOf(
-                        "telephony.call_state" to "ringing",
-                        "telephony.last_source" to source,
-                        "last.event" to "call-ringing",
-                    ),
-                )
-            }
-            TelephonyManager.CALL_STATE_OFFHOOK -> {
-                statusWriter.update(
-                    mapOf(
-                        "telephony.call_state" to "offhook",
-                        "telephony.last_source" to source,
-                        "last.event" to "call-offhook",
-                    ),
-                )
-                maybeStartRecorder(previous)
-            }
-            TelephonyManager.CALL_STATE_IDLE -> {
-                statusWriter.update(
-                    mapOf(
-                        "telephony.call_state" to "idle",
-                        "telephony.last_source" to source,
-                        "last.event" to "call-idle",
-                    ),
-                )
-                if (recorder != null) {
-                    recorder?.requestStop()
-                } else {
-                    lastKnownCallNumberRaw = null
-                }
-            }
-        }
+    @Synchronized
+    private fun onCallStateChanged(
+        state: Int?,
+        source: String,
+        number: String? = null,
+        pollVersion: Long? = null,
+    ) {
+        // A callback received during a slow binder query is newer than that poll.
+        if (pollVersion != null && observationVersion != pollVersion) return
+        if (state == null) return
+        observationVersion++
+        if (!lifecycle.observe(state, number)) return
+        val name = serializeCallState(state)
+        println("Call state changed: $name via $source")
+        statusWriter.update(
+            mapOf(
+                "telephony.call_state" to name,
+                "telephony.last_source" to source,
+                "last.event" to "call-$name",
+            ),
+        )
     }
 
-    private fun maybeStartRecorder(previousState: Int) {
-        if (recorder != null) {
-            return
-        }
-
-        val direction = when (previousState) {
-            TelephonyManager.CALL_STATE_RINGING -> CallDirection.IN
-            TelephonyManager.CALL_STATE_IDLE -> CallDirection.OUT
-            else -> null
-        }
-
-        // When the daemon is driven by polling, we do not get the rich
-        // in-call callbacks that the original system-app architecture relied
-        // on. Capture a best-effort active-call number here so filenames and
-        // the recording log can still include a number on ROMs where the call
-        // log is delayed or sparse.
-        captureActiveCallNumber()
-
+    private fun startRecorder(direction: CallDirection): () -> Unit {
         val session = HeadlessRecorderSession(
             outputDir = config.outputDir,
             minDurationSeconds = config.minDurationSeconds,
@@ -339,37 +305,54 @@ class HeadlessDaemon(
             recordingFormat = config.recordingFormat,
             listener = this,
         )
-        recorder = session
-
-        println("Starting recorder session with direction=${direction?.name ?: "unknown"}")
-        notifier.showRecordingInProgress(config.outputDir, direction)
+        session.start()
         statusWriter.update(
             mapOf(
                 "recorder.state" to "recording",
-                "recording.direction" to (direction?.name?.lowercase() ?: "unknown"),
+                "recording.direction" to direction.name.lowercase(),
                 "last.error" to null,
             ),
         )
-
-        session.start()
+        completion.execute {
+            bestEffort("notify recording start") {
+                notifier.showRecordingInProgress(config.outputDir, direction)
+            }
+        }
+        return session::requestStop
     }
 
     override fun onRecorderFinished(result: HeadlessRecorderSession.Result) {
-        recorder = null
-        notifier.dismissRecordingInProgress()
+        lifecycle.captureFinished { call ->
+            statusWriter.update(mapOf("recorder.state" to "finalizing"))
+            completion.execute {
+                try {
+                    finalizeRecording(result, call)
+                } finally {
+                    lifecycle.finalized {
+                        statusWriter.update(mapOf("recorder.state" to "idle", "recording.direction" to null))
+                    }
+                }
+            }
+        }
+    }
 
-        val resolvedPhoneNumber = HeadlessCallLogResolver.resolveRecentNumber(
-            context = context,
-            direction = result.direction,
-            startedAt = result.startedAt,
-            fallbackRawNumber = lastKnownCallNumberRaw,
-        )
-        lastKnownCallNumberRaw = null
-
-        val finalResult = maybeRenameOutputFile(result, resolvedPhoneNumber)
-
-        if (config.logEnabled) {
-            appendRecordingLog(finalResult, resolvedPhoneNumber)
+    private fun finalizeRecording(result: HeadlessRecorderSession.Result, call: RecorderCall) {
+        val number = try {
+            HeadlessCallLogResolver.resolveRecentNumber(context, call)
+        } catch (e: Exception) {
+            System.err.println("Cannot resolve phone number: ${e.message}")
+            null
+        }
+        val finalResult = try {
+            maybeRenameOutputFile(result, number)
+        } catch (e: Exception) {
+            System.err.println("Cannot rename recording: ${e.message}")
+            result
+        }
+        val historyError = if (config.logEnabled) {
+            bestEffort("append history") { appendRecordingLog(finalResult, number) }
+        } else {
+            null
         }
 
         println(
@@ -378,35 +361,44 @@ class HeadlessDaemon(
         )
         statusWriter.update(
             mapOf(
-                "recorder.state" to "idle",
-                "recording.direction" to null,
                 "last.result" to finalResult.status.serializedName,
                 "last.output" to finalResult.outputFile?.absolutePath,
                 "last.duration_secs" to finalResult.durationSeconds?.toString(),
                 "last.audio_channels" to finalResult.channelCount?.toString(),
                 "last.error" to finalResult.error,
+                "last.history_error" to historyError,
                 "last.event" to "recording-finished",
-                "last.phone_number" to resolvedPhoneNumber?.display,
+                "last.phone_number" to number?.display,
             ),
         )
-
-        when (finalResult.status) {
-            HeadlessRecorderSession.Status.Succeeded -> {
-                if (finalResult.outputFile != null) {
-                    notifier.showRecordingSuccess(
-                        config.outputDir,
-                        finalResult.outputFile,
-                        finalResult.durationSeconds,
-                    )
+        bestEffort("notify recording completion") {
+            notifier.dismissRecordingInProgress()
+            when (finalResult.status) {
+                HeadlessRecorderSession.Status.Succeeded -> finalResult.outputFile?.let {
+                    notifier.showRecordingSuccess(config.outputDir, it, finalResult.durationSeconds)
                 }
-            }
-            HeadlessRecorderSession.Status.Failed -> {
-                notifier.showRecordingFailure(config.outputDir, finalResult.error)
-            }
-            HeadlessRecorderSession.Status.DiscardedTooShort -> {
-                notifier.showRecordingDiscarded(config.outputDir, finalResult.durationSeconds)
+                HeadlessRecorderSession.Status.Failed ->
+                    notifier.showRecordingFailure(config.outputDir, finalResult.error)
+                HeadlessRecorderSession.Status.DiscardedTooShort ->
+                    notifier.showRecordingDiscarded(config.outputDir, finalResult.durationSeconds)
             }
         }
+    }
+
+    private fun handoffRestart() {
+        val module = config.moduleDir.canonicalFile
+        val script = File(module, "action.sh")
+        check(script.isFile) { "Missing restart helper: $script" }
+        // The shell owns the marker and waits for this PID to exit before loading settings.
+        ProcessBuilder(
+            "sh", script.absolutePath, "restart-after-exit", android.os.Process.myPid().toString(),
+        )
+            .directory(module)
+            .redirectInput(File("/dev/null"))
+            .redirectErrorStream(true)
+            .redirectOutput(ProcessBuilder.Redirect.appendTo(File(stateDir, "daemon.log")))
+            .start()
+        exitProcess(0)
     }
 
     @RequiresApi(Build.VERSION_CODES.S)
@@ -432,12 +424,12 @@ class HeadlessDaemon(
 
     @Suppress("DEPRECATION")
     private class HeadlessLegacyCallStateListener(
-        private val handler: (Int) -> Unit,
+        private val handler: (Int, String?) -> Unit,
     ) : PhoneStateListener() {
         @Deprecated("PhoneStateListener is only used for pre-Android 12 compatibility")
         override fun onCallStateChanged(state: Int, phoneNumber: String?) {
             super.onCallStateChanged(state, phoneNumber)
-            handler(state)
+            handler(state, phoneNumber)
         }
     }
 
@@ -449,7 +441,7 @@ class HeadlessDaemon(
     }
 
     private data class PolledState(
-        val state: Int,
+        val state: Int?,
         val source: String,
     )
 
@@ -511,20 +503,18 @@ class HeadlessDaemon(
         null -> null
     }
 
-    private fun captureActiveCallNumber() {
-        if (!lastKnownCallNumberRaw.isNullOrBlank()) {
-            return
-        }
-
-        HeadlessActiveCallNumberResolver.resolveCurrentNumber()?.let { number ->
-            lastKnownCallNumberRaw = number
-            println("Captured active call number via telecom shell snapshot")
-        }
-    }
-
     companion object {
         private const val POLL_INTERVAL_MS = 500L
     }
+}
+
+private inline fun bestEffort(operation: String, block: () -> Unit): String? = try {
+    block()
+    null
+} catch (e: Exception) {
+    val error = e.message ?: e.javaClass.simpleName
+    System.err.println("Failed to $operation: $error")
+    error
 }
 
 private class StatusWriter(
@@ -532,6 +522,10 @@ private class StatusWriter(
 ) {
     @Synchronized
     fun update(overrides: Map<String, String?>) {
+        bestEffort("write recorder status") { write(overrides) }
+    }
+
+    private fun write(overrides: Map<String, String?>) {
         val merged = load()
 
         for ((key, value) in overrides) {
@@ -548,8 +542,10 @@ private class StatusWriter(
                 .sortedBy { it.key }
                 .joinToString(separator = "\n", postfix = "\n") { "${it.key}=${it.value}" },
         )
-        tmp.copyTo(file, overwrite = true)
-        tmp.delete()
+        Files.move(
+            tmp.toPath(), file.toPath(),
+            StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING,
+        )
     }
 
     private fun load(): LinkedHashMap<String, String> {

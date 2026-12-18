@@ -21,9 +21,13 @@ import java.io.OutputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.channels.OverlappingFileLockException
 import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
+import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 import java.time.Instant
 import java.util.Locale
 import java.util.UUID
@@ -73,21 +77,25 @@ object HeadlessTranscriber {
         val tinydiarizeModelPath = File(args[6])
         val state = TranscriberState(moduleDir)
 
-        state.ensure()
-
-        println(
-            JSON.encodeToString(
-                TranscriberStatus(
-                    dependencies = dependencyStatus(whisperPath, modelPath, tinydiarizeModelPath),
-                    outputDir = outputDir.absolutePath,
-                    transcriptDir = transcriptDir.absolutePath,
-                    queue = state.queue.load(),
-                    runtime = state.runtime.load(),
-                    paused = state.pauseFile.exists(),
-                    stopRequested = state.stopFile.exists(),
-                ),
-            ),
-        )
+        val dependencies = dependencyStatus(whisperPath, modelPath, tinydiarizeModelPath)
+        lateinit var status: TranscriberStatus
+        state.queue.update { current ->
+            val running = state.workerRunningLocked()
+            val queue = (if (running) current else state.recoverLocked(current)).withQueuedChannels()
+            status = TranscriberStatus(
+                dependencies = dependencies,
+                outputDir = outputDir.absolutePath,
+                transcriptDir = transcriptDir.absolutePath,
+                queue = queue,
+                runtime = state.runtime.load(),
+                paused = state.pauseFile.exists(),
+                stopRequested = state.stopFile.exists(),
+                workerRunning = running,
+                queueReady = queueReady(queue, dependencies),
+            )
+            queue
+        }
+        println(JSON.encodeToString(status))
     }
 
     private fun runList(args: Array<String>) {
@@ -99,14 +107,11 @@ object HeadlessTranscriber {
         val outputDir = File(args[2])
         val transcriptDir = File(args[3])
         val format = TranscriptFormat.from(args[4])
-        val state = TranscriberState(moduleDir)
-
-        state.ensure()
-        transcriptDir.mkdirs()
-
-        val candidates = recordingFiles(outputDir, transcriptDir)
-            .sortedByDescending { it.lastModified() }
-            .map { buildRecordingCandidate(transcriptDir, it, format, inspectChannels = true) }
+        val files = recordingFiles(outputDir, transcriptDir)
+        val targets = TranscriptTargets(transcriptDir, files, TranscriberState(moduleDir).queue.load())
+        val history = pageHistory(moduleDir, files)
+        val candidates = files.sortedByDescending { it.lastModified() }
+            .map { buildRecordingCandidate(targets, it, format, inspectChannels = true, history = history) }
 
         println(JSON.encodeToString(candidates))
     }
@@ -126,52 +131,52 @@ object HeadlessTranscriber {
         val sort = args[9].lowercase(Locale.ROOT)
         val channelFilter = args[10].lowercase(Locale.ROOT)
 
-        transcriptDir.mkdirs()
-        val matched = recordingFiles(outputDir, transcriptDir)
-            .filter { search.isBlank() || it.name.contains(search, ignoreCase = true) }
-            .filter { file ->
-                val exists = transcriptPath(transcriptDir, file, format).exists()
-                when (transcriptFilter) {
-                    "ready", "with-transcript" -> exists
-                    "missing", "without-transcript" -> !exists
-                    else -> true
-                }
-            }
-            .map { file ->
-                buildRecordingCandidate(
-                    transcriptDir = transcriptDir,
-                    file = file,
-                    format = format,
-                    inspectChannels = channelFilter != "all",
-                )
-            }
-            .filter { candidate ->
-                when (channelFilter) {
-                    "stereo" -> (candidate.audioChannels ?: 0) >= 2
-                    "mono" -> candidate.audioChannels == 1
-                    else -> true
-                }
-            }
-            .let { candidates ->
-                when (sort) {
-                    "oldest" -> candidates.sortedBy { it.modifiedAt }
-                    "name" -> candidates.sortedBy { it.name.lowercase(Locale.ROOT) }
-                    "largest" -> candidates.sortedByDescending { it.sizeBytes }
-                    "smallest" -> candidates.sortedBy { it.sizeBytes }
-                    else -> candidates.sortedByDescending { it.modifiedAt }
-                }
-            }
+        val moduleDir = File(args[1])
+        val files = recordingFiles(outputDir, transcriptDir)
+        val targets = TranscriptTargets(transcriptDir, files, TranscriberState(moduleDir).queue.load())
+        val byValue = compareBy<LibraryRow> { it.value }
+        val order = when (sort) {
+            "name" -> compareBy { row: LibraryRow -> row.file.name.lowercase(Locale.ROOT) }
+            "oldest", "smallest" -> byValue
+            else -> byValue.reversed()
+        }.thenBy { it.file.absolutePath }
 
-        val pageItems = matched.drop(offset).take(limit)
+        // Keep only the requested prefix. Stat just the sort key; build candidates after paging.
+        val prefix = java.util.PriorityQueue(order.reversed())
+        val end = (offset.toLong() + limit).coerceAtMost(files.size.toLong()).toInt()
+        var total = 0
+        for (file in files) {
+            if (search.isNotBlank() && !file.name.contains(search, ignoreCase = true)) continue
+            when (transcriptFilter) {
+                "ready", "with-transcript" -> if (!targets.path(file, format).isFile) continue
+                "missing", "without-transcript" -> if (targets.path(file, format).isFile) continue
+            }
+            val channels = if (channelFilter != "all") inspectAudioChannels(file) else null
+            if (channelFilter == "mono" && channels != 1) continue
+            if (channelFilter == "stereo" && (channels ?: 0) < 2) continue
+            val value = when (sort) {
+                "largest", "smallest" -> file.length()
+                "name" -> 0L
+                else -> file.lastModified()
+            }
+            total++
+            prefix.add(LibraryRow(file, value, channels))
+            if (prefix.size > end) prefix.remove()
+        }
+        val page = prefix.sortedWith(order).drop(offset)
+        val history = pageHistory(moduleDir, page.map { it.file })
+        val pageItems = page.map {
+            buildRecordingCandidate(targets, it.file, format, inspectChannels = false, history = history, channels = it.channels)
+        }
 
         println(
             JSON.encodeToString(
                 RecordingCandidatePage(
-                    total = matched.size,
+                    total = total,
                     offset = offset,
                     limit = limit,
                     items = pageItems,
-                    hasMore = offset + pageItems.size < matched.size,
+                    hasMore = offset.toLong() + pageItems.size < total,
                 ),
             ),
         )
@@ -191,28 +196,51 @@ object HeadlessTranscriber {
             .toList()
     }
 
+    private data class LibraryRow(val file: File, val value: Long, val channels: Int?)
+
+    private fun pageHistory(moduleDir: File, files: List<File>): Map<String, RecordingLogEntry> {
+        if (files.isEmpty()) return emptyMap()
+        val paths = files.mapTo(mutableSetOf()) { it.absolutePath }
+        val history = mutableMapOf<String, RecordingLogEntry>()
+        for (entry in RecordingLogStore(File(moduleDir, ".state/recording-log.json")).entries()) {
+            val path = entry.outputFile ?: continue
+            if (paths.remove(path)) history[path] = entry
+            if (paths.isEmpty()) break
+        }
+        return history
+    }
+
     private fun buildRecordingCandidate(
-        transcriptDir: File,
+        targets: TranscriptTargets,
         file: File,
         format: TranscriptFormat,
         inspectChannels: Boolean,
+        history: Map<String, RecordingLogEntry>,
+        channels: Int? = null,
     ): RecordingCandidate {
-        val txt = transcriptPath(transcriptDir, file, TranscriptFormat.Txt)
-        val docx = transcriptPath(transcriptDir, file, TranscriptFormat.Docx)
-        val selected = transcriptPath(transcriptDir, file, format)
+        val txt = targets.path(file, TranscriptFormat.Txt)
+        val docx = targets.path(file, TranscriptFormat.Docx)
+        val selected = when (format) {
+            TranscriptFormat.Txt -> txt
+            TranscriptFormat.Docx -> docx
+            else -> targets.path(file, format)
+        }
+        val entry = history[file.absolutePath]
         return RecordingCandidate(
             path = file.absolutePath,
             name = file.name,
             sizeBytes = file.length(),
             modifiedAt = Instant.ofEpochMilli(file.lastModified()).toString(),
-            audioChannels = if (inspectChannels) inspectAudioChannels(file) else null,
+            audioChannels = if (inspectChannels) inspectAudioChannels(file) else channels,
             transcriptTxtPath = txt.absolutePath,
             transcriptDocxPath = docx.absolutePath,
-            transcriptTxtExists = txt.exists(),
-            transcriptDocxExists = docx.exists(),
+            transcriptTxtExists = txt.isFile,
+            transcriptDocxExists = docx.isFile,
             selectedTranscriptPath = selected.absolutePath,
-            selectedTranscriptExists = selected.exists(),
+            selectedTranscriptExists = selected.isFile,
             audioFormat = file.extension.lowercase(Locale.ROOT),
+            durationSeconds = entry?.durationSeconds,
+            direction = entry?.direction,
         )
     }
 
@@ -259,37 +287,72 @@ object HeadlessTranscriber {
         val state = TranscriberState(moduleDir)
         val notifier = TranscriberNotifier(notificationsEnabled)
 
-        state.ensure()
-        state.recoverStaleRunningJobs()
-        state.stopFile.delete()
-
-        while (true) {
-            if (state.stopFile.exists()) {
-                state.runtime.save(TranscriberRuntime(state = "stopped", stage = "stopped"))
-                return
+        state.withWorkerOwnership(start = { current ->
+            val recovered = state.recoverLocked(current).withQueuedChannels().repairCollisions()
+            if (!state.pauseFile.exists() && transcriberEnabled(moduleDir)) {
+                Files.deleteIfExists(state.stopFile.toPath())
             }
-
-            if (state.pauseFile.exists()) {
-                state.runtime.save(TranscriberRuntime(state = "paused", stage = "paused"))
-                return
+            recovered
+        }) {
+            val dependencies = dependencyStatus(whisperPath, modelPath, tinydiarizeModelPath)
+            while (true) {
+                val job = state.claimNext { transcriberEnabled(moduleDir) && queueReady(it, dependencies) }
+                    ?: break
+                val keepGoing = processJob(
+                    state = state,
+                    notifier = notifier,
+                    job = job,
+                    whisperPath = whisperPath,
+                    modelPath = modelPath,
+                    tinydiarizeModelPath = tinydiarizeModelPath,
+                    defaultSpeakerSelfName = defaultSpeakerSelfName,
+                )
+                if (!keepGoing) break
             }
-
-            val job = state.queue.load().jobs.firstOrNull { it.status == JobStatus.Queued.serializedName }
-            if (job == null) {
-                state.runtime.save(TranscriberRuntime(state = "idle"))
-                return
-            }
-
-            processJob(
-                state = state,
-                notifier = notifier,
-                job = job,
-                whisperPath = whisperPath,
-                modelPath = modelPath,
-                tinydiarizeModelPath = tinydiarizeModelPath,
-                defaultSpeakerSelfName = defaultSpeakerSelfName,
-            )
         }
+    }
+
+    private fun configFile(moduleDir: File, key: String) = File(moduleDir, ".config/$key")
+
+    private fun transcriberEnabled(moduleDir: File): Boolean {
+        val file = configFile(moduleDir, "transcriber.enabled")
+        return file.isFile && parseBoolean(file.readText().trim(), default = false)
+    }
+
+    private fun configuredDependencies(moduleDir: File): TranscriberDependencies {
+        fun path(key: String, fallback: String): File {
+            val setting = configFile(moduleDir, "transcriber.$key")
+            return if (setting.isFile) File(setting.readText().trim()) else File(moduleDir, "tools/transcriber/$fallback")
+        }
+        return dependencyStatus(
+            path("whisper_path", "whisper-cli"),
+            path("model_path", "models/ggml-base.en.bin"),
+            path("tinydiarize_model_path", "models/ggml-small.en-tdrz.bin"),
+        )
+    }
+
+    private fun TranscriptionQueue.withQueuedChannels(): TranscriptionQueue {
+        if (jobs.none { it.status == "queued" && it.audioChannels == null }) return this
+        return copy(jobs = jobs.map {
+            if (it.status == "queued" && it.audioChannels == null) {
+                it.copy(audioChannels = inspectAudioChannels(File(it.recordingPath)))
+            } else it
+        })
+    }
+
+    internal fun queueReady(queue: TranscriptionQueue, dependencies: TranscriberDependencies): Boolean {
+        var any = false
+        for (job in queue.jobs) {
+            if (job.status != "queued") continue
+            any = true
+            val ready = when (job.audioChannels) {
+                null -> dependencies.readyForStereo || dependencies.readyForMonoDiarization
+                1 -> dependencies.readyForMonoDiarization
+                else -> dependencies.readyForStereo
+            }
+            if (!ready) return false
+        }
+        return any
     }
 
     private fun runControl(args: Array<String>) {
@@ -299,38 +362,39 @@ object HeadlessTranscriber {
 
         val state = TranscriberState(File(args[1]))
         val command = args[2]
-        state.ensure()
-
         when (command) {
-            "pause" -> {
-                state.pauseFile.writeText("1\n")
-                state.runtime.update { it.copy(state = "paused", stage = "paused") }
-            }
-            "resume" -> {
-                state.pauseFile.delete()
-                state.stopFile.delete()
-                state.runtime.update { it.copy(state = "resuming", stage = "resuming") }
-            }
-            "stop" -> {
-                state.stopFile.writeText("1\n")
-                state.pauseFile.delete()
-                state.queue.update { queue ->
-                    queue.copy(
-                        jobs = queue.jobs.map { job ->
-                            if (job.status == JobStatus.Running.serializedName) {
-                                job.copy(
-                                    status = JobStatus.Cancelled.serializedName,
-                                    error = "Stopped by user",
-                                    completedAt = Instant.now().toString(),
-                                )
-                            } else {
-                                job
-                            }
-                        },
-                    )
+            "pause", "resume", "stop" -> state.queue.update { current ->
+                val running = state.workerRunningLocked()
+                val queue = if (running) current else state.recoverLocked(current)
+                when (command) {
+                    "resume" -> {
+                        check(!running && state.pauseFile.exists()) { "Queue is not paused or is still pausing" }
+                        check(transcriberEnabled(state.moduleDir)) { "Transcriber is disabled" }
+                        val pending = queue.withQueuedChannels()
+                        check(queueReady(pending, configuredDependencies(state.moduleDir))) {
+                            "No queued recordings or required components are missing"
+                        }
+                        Files.deleteIfExists(state.stopFile.toPath())
+                        Files.delete(state.pauseFile.toPath())
+                        state.runtime.save(TranscriberRuntime(state = "resuming", stage = "resuming"))
+                        pending
+                    }
+                    "pause" -> {
+                        check(running && !state.stopFile.exists()) { "No running worker to pause" }
+                        state.pauseFile.writeText("1\n")
+                        state.runtime.save(TranscriberRuntime(state = "paused", stage = "paused"))
+                        queue.interruptRunning(stopped = false)
+                    }
+                    else -> {
+                        state.stopFile.writeText("1\n")
+                        Files.deleteIfExists(state.pauseFile.toPath())
+                        val stage = if (running) "stopping" else "stopped"
+                        state.runtime.save(TranscriberRuntime(state = stage, stage = stage))
+                        queue.interruptRunning(stopped = true)
+                    }
                 }
-                state.runtime.update { it.copy(state = "stopping", stage = "stopping") }
             }
+
             "clear" -> {
                 state.queue.update { queue ->
                     queue.copy(jobs = queue.jobs.filter { it.status in ACTIVE_STATUSES })
@@ -460,81 +524,75 @@ object HeadlessTranscriber {
         val resolvedSpeakerRemoteName = normalizeSpeakerName(speakerRemoteName, DEFAULT_REMOTE_SPEAKER_NAME)
         val state = TranscriberState(moduleDir)
 
-        state.ensure()
-        transcriptDir.mkdirs()
+        val sources = recordings.map { it.absoluteFile.normalize() }
+        val outputSetting = configFile(moduleDir, "output.dir")
+        val library = if (outputSetting.isFile) {
+            val root = File(outputSetting.readText().trim())
+            if (root.isAbsolute) recordingFiles(root, transcriptDir) else emptyList()
+        } else emptyList()
 
-        val conflicts = recordings.filter { transcriptPath(transcriptDir, it, format).exists() }
-        if (conflictPolicy == ConflictPolicy.Cancel && conflicts.isNotEmpty()) {
-            return EnqueueResult(
-                queued = emptyList(),
-                skipped = emptyList(),
-                conflicts = conflicts.map { it.absolutePath },
-                cancelled = true,
-            )
+        fun destinations(queue: TranscriptionQueue): Map<File, File> {
+            val targets = TranscriptTargets(transcriptDir, library + sources, queue)
+            return sources.associateWith { targets.path(it, format) }
         }
 
-        val existingQueue = state.queue.load()
-        val queuedPaths = existingQueue.jobs
-            .filter { it.status in ACTIVE_STATUSES }
-            .map { it.recordingPath }
-            .toSet()
-        val jobs = mutableListOf<TranscriptionJob>()
-        val skipped = mutableListOf<String>()
+        fun conflicts(paths: Map<File, File>) = paths.filterValues { it.exists() }.keys.map { it.absolutePath }
 
-        for (recording in recordings) {
-            if (!recording.isFile || recording.extension.lowercase(Locale.ROOT) !in AUDIO_EXTENSIONS) {
-                skipped += recording.absolutePath
-                continue
-            }
-
-            val transcript = transcriptPath(transcriptDir, recording, format)
-            if (transcript.exists() && conflictPolicy == ConflictPolicy.Skip) {
-                skipped += recording.absolutePath
-                continue
-            }
-            if (recording.absolutePath in queuedPaths) {
-                skipped += recording.absolutePath
-                continue
-            }
-
-            jobs += TranscriptionJob(
-                id = "${Instant.now().toEpochMilli()}-${UUID.randomUUID().toString().take(8)}",
-                recordingPath = recording.absolutePath,
-                transcriptPath = transcript.absolutePath,
-                language = language.ifBlank { "en" },
-                format = format.serializedName,
-                overwrite = conflictPolicy == ConflictPolicy.Overwrite,
-                status = JobStatus.Queued.serializedName,
-                createdAt = Instant.now().toString(),
-                audioChannels = inspectAudioChannels(recording),
-                speakerSelfName = resolvedSpeakerSelfName,
-                speakerRemoteName = resolvedSpeakerRemoteName,
-            )
+        if (conflictPolicy == ConflictPolicy.Preview) {
+            // A read-only snapshot: the real enqueue rechecks the conflict set under lock.
+            return EnqueueResult(emptyList(), emptyList(), conflicts(destinations(state.queue.load())), false)
         }
 
-        if (jobs.isNotEmpty()) {
-            state.queue.update { queue ->
-                queue.copy(jobs = queue.jobs + jobs)
+        val candidates = sources.distinct().filter {
+            it.isFile && it.extension.lowercase(Locale.ROOT) in AUDIO_EXTENSIONS
+        }.associateWith { inspectAudioChannels(it) }
+        lateinit var result: EnqueueResult
+        state.queue.update { queue ->
+            val paths = destinations(queue)
+            val existing = conflicts(paths)
+            if (conflictPolicy == ConflictPolicy.Cancel && existing.isNotEmpty()) {
+                result = EnqueueResult(emptyList(), emptyList(), existing, true)
+                return@update queue
             }
+            val active = queue.jobs.filter { it.status in ACTIVE_STATUSES }
+                .mapTo(mutableSetOf()) { File(it.recordingPath).absoluteFile.normalize() }
+            val jobs = mutableListOf<TranscriptionJob>()
+            val skipped = mutableListOf<String>()
+            for (recording in sources) {
+                val transcript = paths.getValue(recording)
+                if (recording !in candidates || !active.add(recording) ||
+                    (transcript.exists() && conflictPolicy == ConflictPolicy.Skip)
+                ) {
+                    skipped += recording.absolutePath
+                    continue
+                }
+                jobs += TranscriptionJob(
+                    id = "${Instant.now().toEpochMilli()}-${UUID.randomUUID().toString().take(8)}",
+                    recordingPath = recording.absolutePath,
+                    transcriptPath = transcript.absolutePath,
+                    language = language.ifBlank { "en" },
+                    format = format.serializedName,
+                    overwrite = conflictPolicy == ConflictPolicy.Overwrite,
+                    status = JobStatus.Queued.serializedName,
+                    createdAt = Instant.now().toString(),
+                    audioChannels = candidates[recording],
+                    speakerSelfName = resolvedSpeakerSelfName,
+                    speakerRemoteName = resolvedSpeakerRemoteName,
+                )
+            }
+            result = EnqueueResult(jobs, skipped, existing, false)
+            queue.copy(jobs = queue.jobs + jobs)
         }
-
-        return EnqueueResult(
-            queued = jobs,
-            skipped = skipped,
-            conflicts = conflicts.map { it.absolutePath },
-            cancelled = false,
-        )
+        return result
     }
 
     internal fun hasPendingJobs(moduleDir: File): Boolean {
         val state = TranscriberState(moduleDir)
-        state.ensure()
         return state.queue.load().jobs.any { it.status in ACTIVE_STATUSES }
     }
 
     internal fun hasRunningJobs(moduleDir: File): Boolean {
         val state = TranscriberState(moduleDir)
-        state.ensure()
         return state.queue.load().jobs.any { it.status == JobStatus.Running.serializedName }
     }
 
@@ -546,270 +604,185 @@ object HeadlessTranscriber {
         modelPath: File,
         tinydiarizeModelPath: File,
         defaultSpeakerSelfName: String,
-    ) {
-        val startedAt = Instant.now()
+    ): Boolean {
         val recording = File(job.recordingPath)
+        var workDir: File? = null
+        try {
+            if (!recording.isFile) throw IOException("Recording is missing")
+            if (!job.overwrite && File(job.transcriptPath).exists()) {
+                state.updateRunning(job) { it.skipped() }
+                return true
+            }
+            state.workDir.mkdirs()
+            val scratch = Files.createTempDirectory(state.workDir.toPath(), "job-").toFile()
+            workDir = scratch
+            return executeJob(
+                state, notifier, job, whisperPath, modelPath, tinydiarizeModelPath,
+                defaultSpeakerSelfName, recording, scratch,
+            )
+        } catch (e: Exception) {
+            val message = e.localizedMessage ?: e.javaClass.simpleName
+            val failed = state.updateRunning(job) {
+                it.copy(
+                    status = "failed", progress = 0, stage = "failed",
+                    error = message, completedAt = Instant.now().toString(),
+                )
+            }
+            if (failed) notifier.showFailure(recording, message)
+            return true
+        } finally {
+            workDir?.deleteRecursively()
+        }
+    }
+
+    private fun executeJob(
+        state: TranscriberState,
+        notifier: TranscriberNotifier,
+        job: TranscriptionJob,
+        whisperPath: File,
+        modelPath: File,
+        tinydiarizeModelPath: File,
+        defaultSpeakerSelfName: String,
+        recording: File,
+        workDir: File,
+    ): Boolean {
+        val startedAt = Instant.parse(job.startedAt)
         val transcript = File(job.transcriptPath)
         val speakerSelfName = normalizeSpeakerName(job.speakerSelfName.ifBlank { defaultSpeakerSelfName })
         val speakerRemoteName = normalizeSpeakerName(job.speakerRemoteName, DEFAULT_REMOTE_SPEAKER_NAME)
-        var channels = inspectAudioChannels(recording)
-        var activeWorkDir: File? = null
-
-        fun cleanupWork() {
-            activeWorkDir?.deleteRecursively()
-            activeWorkDir = null
-        }
-
-        fun fail(message: String) {
-            state.queue.replace(job.id) {
+        val preparedRecording = prepareRecordingForWhisper(recording, workDir)
+        val channels = preparedRecording.audioChannels ?: job.audioChannels
+        val diarization = if ((channels ?: 1) >= 2) DiarizationMode.Stereo else DiarizationMode.TinyDiarize
+        val chosenModel = if (diarization == DiarizationMode.Stereo) modelPath else tinydiarizeModelPath
+        if (!validInstalledCli(whisperPath) || !validInstalledModel(chosenModel)) {
+            state.updateRunning(job) {
+                state.runtime.save(TranscriberRuntime(state = "blocked", stage = "blocked"))
                 it.copy(
-                    status = JobStatus.Failed.serializedName,
-                    progress = 0,
-                    stage = "failed",
-                    error = message,
-                    completedAt = Instant.now().toString(),
-                    audioChannels = channels,
+                    status = "queued", stage = "queued", startedAt = null, audioChannels = channels,
+                    error = "Prepare the required ${diarization.serializedName} components",
                 )
             }
+            return false
+        }
+        val owned = state.updateRunning(job) {
             state.runtime.save(
                 TranscriberRuntime(
-                    state = "failed",
-                    stage = "failed",
-                    activeJobId = job.id,
-                    activeFile = recording.absolutePath,
-                    error = message,
+                    state = "running", stage = "transcribing", activeJobId = job.id,
+                    activeFile = recording.absolutePath, progress = 0, diarizationMode = diarization.serializedName,
                 ),
             )
-            notifier.showFailure(recording, message)
-            cleanupWork()
+            it.copy(stage = "transcribing", audioChannels = channels, diarizationMode = diarization.serializedName)
         }
-
-        if (!recording.isFile) {
-            fail("Recording is missing")
-            return
-        }
-
-        if (transcript.exists() && !job.overwrite) {
-            state.queue.replace(job.id) {
-                it.copy(
-                    status = JobStatus.Skipped.serializedName,
-                    progress = 100,
-                    stage = "skipped",
-                    error = "Transcript already exists",
-                    completedAt = Instant.now().toString(),
-                )
-            }
-            return
-        }
-
-        state.queue.replace(job.id) {
-            it.copy(
-                status = JobStatus.Running.serializedName,
-                progress = 0,
-                stage = "preparing",
-                startedAt = startedAt.toString(),
-                error = null,
-            )
-        }
-        state.runtime.save(
-            TranscriberRuntime(
-                state = "running",
-                stage = "preparing",
-                activeJobId = job.id,
-                activeFile = recording.absolutePath,
-                progress = 0,
-            ),
-        )
-
-        val safeWorkId = job.id.replace(Regex("[^A-Za-z0-9._-]"), "_")
-        val workDir = File(state.workDir, safeWorkId).apply { mkdirs() }
-        activeWorkDir = workDir
-        val preparedRecording = try {
-            prepareRecordingForWhisper(recording, workDir)
-        } catch (e: Exception) {
-            fail(e.localizedMessage ?: e.javaClass.simpleName)
-            return
-        }
-        channels = preparedRecording.audioChannels ?: channels
-
-        val diarization = try {
-            diarizationMode(channels, tinydiarizeModelPath)
-        } catch (e: Exception) {
-            fail(e.localizedMessage ?: e.javaClass.simpleName)
-            return
-        }
-        val chosenModel = when (diarization) {
-            DiarizationMode.TinyDiarize -> tinydiarizeModelPath
-            DiarizationMode.Stereo -> modelPath
-        }
-
-        if (!whisperPath.isFile) {
-            fail("Missing whisper.cpp CLI: ${whisperPath.absolutePath}")
-            return
-        }
-        if (!whisperPath.canExecute()) {
-            whisperPath.setExecutable(true)
-            if (!whisperPath.canExecute()) {
-                fail("whisper.cpp CLI is not executable: ${whisperPath.absolutePath}")
-                return
-            }
-        }
-        if (!chosenModel.isFile) {
-            fail("Missing Whisper model: ${chosenModel.absolutePath}")
-            return
-        }
-        state.queue.replace(job.id) {
-            it.copy(
-                status = JobStatus.Running.serializedName,
-                progress = 0,
-                stage = "transcribing",
-                error = null,
-                audioChannels = channels,
-                diarizationMode = diarization.serializedName,
-            )
-        }
-        state.runtime.save(
-            TranscriberRuntime(
-                state = "running",
-                stage = "transcribing",
-                activeJobId = job.id,
-                activeFile = recording.absolutePath,
-                progress = 0,
-                diarizationMode = diarization.serializedName,
-            ),
-        )
+        if (!owned) return true
         notifier.showStarted(recording, diarization)
 
-        val execution = try {
-            when (diarization) {
-                DiarizationMode.Stereo -> transcribeStereoRecording(
-                    state = state,
-                    job = job,
-                    startedAt = startedAt,
-                    activeFile = recording,
-                    whisperPath = whisperPath,
-                    modelPath = modelPath,
-                    language = job.language,
-                    workDir = workDir,
-                    preparedRecording = preparedRecording.file,
+        val execution = when (diarization) {
+            DiarizationMode.Stereo -> transcribeStereoRecording(
+                state = state,
+                job = job,
+                startedAt = startedAt,
+                activeFile = recording,
+                whisperPath = whisperPath,
+                modelPath = modelPath,
+                language = job.language,
+                workDir = workDir,
+                preparedRecording = preparedRecording.file,
+                speakerSelfName = speakerSelfName,
+            )
+            DiarizationMode.TinyDiarize -> transcribeSinglePass(
+                state = state,
+                job = job,
+                startedAt = startedAt,
+                activeFile = recording,
+                whisperPath = whisperPath,
+                modelPath = chosenModel,
+                recording = preparedRecording.file,
+                language = job.language,
+                outputBase = File(workDir, "whisper"),
+                diarization = diarization,
+                progressBase = 0,
+                progressSpan = 100,
+            ) { outputBase, rawTranscript ->
+                buildNormalizedTranscript(
+                    diarization = diarization,
+                    outputBase = outputBase,
+                    rawTranscript = rawTranscript,
                     speakerSelfName = speakerSelfName,
                 )
-                DiarizationMode.TinyDiarize -> transcribeSinglePass(
-                    state = state,
-                    job = job,
-                    startedAt = startedAt,
-                    activeFile = recording,
-                    whisperPath = whisperPath,
-                    modelPath = chosenModel,
-                    recording = preparedRecording.file,
-                    language = job.language,
-                    outputBase = File(workDir, "whisper"),
-                    diarization = diarization,
-                    progressBase = 0,
-                    progressSpan = 100,
-                ) { outputBase, rawTranscript ->
-                    buildNormalizedTranscript(
-                        diarization = diarization,
-                        outputBase = outputBase,
-                        rawTranscript = rawTranscript,
-                        speakerSelfName = speakerSelfName,
-                    )
-                }
             }
-        } catch (e: Exception) {
-            fail(e.localizedMessage ?: e.javaClass.simpleName)
-            return
         }
-
         val normalized = when (execution) {
-            is TranscriptionExecutionResult.Cancelled -> {
-                if (execution.reason == CancellationReason.Paused) {
-                    state.queue.replace(job.id) {
-                        it.copy(
-                            status = JobStatus.Queued.serializedName,
-                            progress = 0,
-                            stage = "queued",
-                            startedAt = null,
-                            completedAt = null,
-                            error = "Paused; processing will restart from the beginning",
-                            audioChannels = channels,
-                            diarizationMode = diarization.serializedName,
-                        )
-                    }
-                    state.runtime.save(
-                        TranscriberRuntime(
-                            state = "paused",
-                            stage = "paused",
-                            activeJobId = job.id,
-                            activeFile = recording.absolutePath,
-                            progress = 0,
-                            diarizationMode = diarization.serializedName,
-                            error = "Paused safely before transcript export",
-                        ),
-                    )
-                    cleanupWork()
-                    return
-                }
-
-                state.queue.replace(job.id) {
-                    it.copy(
-                        status = JobStatus.Cancelled.serializedName,
-                        stage = "cancelled",
-                        error = "Stopped by user",
-                        completedAt = Instant.now().toString(),
-                    )
-                }
-                notifier.showFailure(recording, "Stopped by user")
-                cleanupWork()
-                return
-            }
-            is TranscriptionExecutionResult.Failure -> {
-                fail(execution.message)
-                return
-            }
+            is TranscriptionExecutionResult.Cancelled -> return true
+            is TranscriptionExecutionResult.Failure -> throw IOException(execution.message)
             is TranscriptionExecutionResult.Success -> applyRemoteSpeakerName(execution.transcript, speakerRemoteName)
         }
 
-        state.queue.replace(job.id) { it.copy(stage = "exporting", progress = 99) }
-        state.runtime.update { it.copy(stage = "exporting", progress = 99) }
-        try {
-            writeTranscriptAtomically(
-                transcript = transcript,
-                format = TranscriptFormat.from(job.format),
-                job = job,
-                recording = recording,
-                normalized = normalized,
-                speakerSelfName = speakerSelfName,
-                speakerRemoteName = speakerRemoteName,
-                diarization = diarization,
-            )
-        } catch (e: Exception) {
-            fail(e.localizedMessage ?: e.javaClass.simpleName)
-            return
+        val exporting = state.updateRunning(job) {
+            state.runtime.save(state.runtime.load().copy(stage = "exporting", progress = 99))
+            it.copy(stage = "exporting", progress = 99)
         }
+        if (!exporting) return true
+        stageTranscript(
+            transcript = transcript,
+            format = TranscriptFormat.from(job.format),
+            job = job,
+            recording = recording,
+            normalized = normalized,
+            speakerSelfName = speakerSelfName,
+            speakerRemoteName = speakerRemoteName,
+            diarization = diarization,
+        ) { temporary ->
+            if (publishIfOwned(state, job, temporary)) notifier.showSuccess(recording, transcript)
+        }
+        return true
+    }
 
-        state.queue.replace(job.id) {
-            it.copy(
-                status = JobStatus.Succeeded.serializedName,
-                progress = 100,
-                stage = "complete",
-                error = null,
-                completedAt = Instant.now().toString(),
-                transcriptPath = transcript.absolutePath,
+    private fun TranscriptionJob.skipped() = copy(
+        status = "skipped", stage = "skipped", progress = 100, error = "Transcript already exists",
+        completedAt = Instant.now().toString(),
+    )
+
+    internal fun publishIfOwned(state: TranscriberState, job: TranscriptionJob, temporary: File): Boolean {
+        var published = false
+        state.updateRunning(job) { current ->
+            val destination = File(current.transcriptPath)
+            if (current.overwrite) {
+                replaceFileAtomically(temporary, destination)
+            } else {
+                try {
+                    publishNew(temporary, destination)
+                } catch (_: FileAlreadyExistsException) {
+                    return@updateRunning current.skipped()
+                }
+            }
+            published = true
+            current.copy(
+                status = "succeeded", progress = 100, stage = "complete",
+                error = null, completedAt = Instant.now().toString(),
             )
         }
-        state.runtime.save(
-            TranscriberRuntime(
-                state = "completed",
-                stage = "complete",
-                activeJobId = job.id,
-                activeFile = recording.absolutePath,
-                progress = 100,
-                diarizationMode = diarization.serializedName,
-            ),
-        )
-        notifier.showSuccess(recording, transcript)
-        cleanupWork()
+        return published
+    }
+
+    internal fun publishNew(source: File, target: File, link: (Path, Path) -> Path = Files::createLink) {
+        // A hard link publishes the complete inode without replacing a concurrent writer.
+        // Emulated storage may deny links; CREATE_NEW still guarantees no clobber there.
+        try {
+            link(target.toPath(), source.toPath())
+            return
+        } catch (e: FileAlreadyExistsException) {
+            throw e
+        } catch (_: UnsupportedOperationException) {
+        } catch (_: SecurityException) {
+        } catch (_: IOException) {
+        }
+        val output = Files.newOutputStream(target.toPath(), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
+        try {
+            output.use { out -> source.inputStream().use { it.copyTo(out) } }
+        } catch (e: IOException) {
+            target.delete()
+            throw e
+        }
     }
 
     private fun buildWhisperCommand(
@@ -1115,18 +1088,21 @@ object HeadlessTranscriber {
                     parseProgress(line)?.let { progress ->
                         val scaledProgress = scaleProgress(progress, progressBase, progressSpan)
                         val etaSeconds = estimateEtaSeconds(startedAt, scaledProgress, state.queue.load())
-                        state.queue.replace(job.id) { it.copy(progress = scaledProgress) }
-                        state.runtime.save(
-                            TranscriberRuntime(
-                                state = "running",
-                                stage = "transcribing",
-                                activeJobId = job.id,
-                                activeFile = activeFile.absolutePath,
-                                progress = scaledProgress,
-                                etaSeconds = etaSeconds,
-                                diarizationMode = diarization.serializedName,
-                            ),
-                        )
+                        state.updateRunning(job) { active ->
+                            if (active.stage != "transcribing") return@updateRunning active
+                            state.runtime.save(
+                                TranscriberRuntime(
+                                    state = "running",
+                                    stage = "transcribing",
+                                    activeJobId = job.id,
+                                    activeFile = activeFile.absolutePath,
+                                    progress = scaledProgress,
+                                    etaSeconds = etaSeconds,
+                                    diarizationMode = diarization.serializedName,
+                                ),
+                            )
+                            active.copy(progress = scaledProgress)
+                        }
                     }
                 }
             }
@@ -2308,7 +2284,7 @@ object HeadlessTranscriber {
     private fun formatSubtitleTimestamp(totalMs: Long, separator: Char): String =
         formatTranscriptTimestamp(totalMs).replace('.', separator)
 
-    private fun writeTranscriptAtomically(
+    private fun stageTranscript(
         transcript: File,
         format: TranscriptFormat,
         job: TranscriptionJob,
@@ -2317,6 +2293,7 @@ object HeadlessTranscriber {
         speakerSelfName: String,
         speakerRemoteName: String,
         diarization: DiarizationMode,
+        commit: (File) -> Unit,
     ) {
         val parent = transcript.parentFile ?: throw IOException("Transcript path has no parent directory")
         parent.mkdirs()
@@ -2363,11 +2340,7 @@ object HeadlessTranscriber {
                 )
             }
 
-            try {
-                replaceFileAtomically(temporary, transcript)
-            } catch (e: Exception) {
-                throw IOException("Unable to publish transcript: ${e.localizedMessage ?: e.javaClass.simpleName}", e)
-            }
+            commit(temporary)
         } finally {
             temporary.delete()
         }
@@ -2521,42 +2494,83 @@ object HeadlessTranscriber {
         whisperPath: File,
         modelPath: File,
         tinydiarizeModelPath: File,
-    ): TranscriberDependencies = TranscriberDependencies(
-        whisperPath = whisperPath.absolutePath,
-        whisperExists = whisperPath.isFile,
-        whisperExecutable = whisperPath.canExecute(),
-        modelPath = modelPath.absolutePath,
-        modelExists = modelPath.isFile,
-        tinydiarizeModelPath = tinydiarizeModelPath.absolutePath,
-        tinydiarizeModelExists = tinydiarizeModelPath.isFile,
-        readyForStereo = whisperPath.isFile && modelPath.isFile,
-        readyForMonoDiarization = whisperPath.isFile && tinydiarizeModelPath.isFile,
-    )
-
-    private fun diarizationMode(
-        audioChannels: Int?,
-        tinydiarizeModelPath: File,
-    ): DiarizationMode {
-        if (audioChannels != null && audioChannels >= 2) {
-            return DiarizationMode.Stereo
-        }
-
-        if (tinydiarizeModelPath.isFile) {
-            return DiarizationMode.TinyDiarize
-        }
-
-        throw IllegalStateException(
-            "Mono recording requires ${tinydiarizeModelPath.absolutePath} for speaker labels. " +
-            "Enable experimental stereo recording for future calls or add a TinyDiarize model.",
+    ): TranscriberDependencies {
+        val cliReady = validInstalledCli(whisperPath)
+        val modelReady = validInstalledModel(modelPath)
+        val monoReady = validInstalledModel(tinydiarizeModelPath)
+        return TranscriberDependencies(
+            whisperPath = whisperPath.absolutePath,
+            whisperExists = whisperPath.isFile,
+            whisperExecutable = cliReady,
+            modelPath = modelPath.absolutePath,
+            modelExists = modelReady,
+            tinydiarizeModelPath = tinydiarizeModelPath.absolutePath,
+            tinydiarizeModelExists = monoReady,
+            readyForStereo = cliReady && modelReady,
+            readyForMonoDiarization = cliReady && monoReady,
         )
     }
 
-    internal fun transcriptPath(transcriptDir: File, recording: File, format: TranscriptFormat): File {
-        val sanitizedStem = recording.nameWithoutExtension
-            .replace(Regex("""[\\/:*?"<>|]"""), "_")
-            .ifBlank { "recording" }
+    private val unsafeStemCharacters = Regex("""[\\/:*?"<>|]""")
+    private val reservedSuffix = Regex("(?i)_bcr_[0-9a-f]{32}$")
 
-        return File(transcriptDir, "$sanitizedStem.${format.extension}")
+    private fun stem(recording: File) =
+        recording.nameWithoutExtension.replace(unsafeStemCharacters, "_").ifBlank { "recording" }
+
+    internal fun transcriptPath(transcriptDir: File, recording: File, format: TranscriptFormat): File =
+        File(transcriptDir, "${stem(recording)}.${format.extension}")
+
+    private fun taggedPath(dir: File, source: File, format: TranscriptFormat): File {
+        val id = UUID.nameUUIDFromBytes(source.absolutePath.toByteArray()).toString().replace("-", "")
+        return File(dir, "${stem(source)}_bcr_$id.${format.extension}")
+    }
+
+    // Index all source names before filtering or paging. A prior queue reservation is
+    // evidence of ownership, but an ambiguous legacy file alone is not.
+    private class TranscriptTargets(val dir: File, files: List<File>, queue: TranscriptionQueue) {
+        private val ambiguous = mutableSetOf<String>()
+        private val reservations = mutableMapOf<String, MutableSet<String>>()
+
+        init {
+            val first = mutableMapOf<String, String>()
+            fun register(file: File) {
+                val key = stem(file).lowercase(Locale.ROOT)
+                val prior = first.putIfAbsent(key, file.absolutePath)
+                if (prior != null && prior != file.absolutePath) ambiguous += key
+            }
+            files.forEach(::register)
+            for (job in queue.jobs) {
+                val target = File(job.transcriptPath)
+                if (target.parentFile != dir.absoluteFile) continue
+                register(File(job.recordingPath))
+                reservations.getOrPut(target.name.lowercase(Locale.ROOT)) { mutableSetOf() }.add(job.recordingPath)
+            }
+        }
+
+        fun path(file: File, format: TranscriptFormat): File {
+            val legacy = transcriptPath(dir, file, format)
+            val owners = reservations[legacy.name.lowercase(Locale.ROOT)]
+            val tagged = taggedPath(dir, file, format)
+            return when {
+                reservedSuffix.containsMatchIn(legacy.nameWithoutExtension) -> tagged
+                owners != null -> if (owners.singleOrNull() == file.absolutePath) legacy else tagged
+                legacy.nameWithoutExtension.lowercase(Locale.ROOT) in ambiguous -> tagged
+                tagged.name.lowercase(Locale.ROOT) in reservations || tagged.isFile -> tagged
+                else -> legacy
+            }
+        }
+    }
+
+    private fun TranscriptionQueue.repairCollisions(): TranscriptionQueue {
+        val shared = jobs.groupBy { it.transcriptPath.lowercase(Locale.ROOT) }
+            .filterValues { group -> group.any { it.recordingPath != group.first().recordingPath } }.keys
+        if (shared.isEmpty()) return this
+        return copy(jobs = jobs.map { job ->
+            if (job.status != "queued" || job.transcriptPath.lowercase(Locale.ROOT) !in shared) return@map job
+            val parent = File(job.transcriptPath).absoluteFile.parentFile ?: return@map job
+            val unique = taggedPath(parent, File(job.recordingPath), TranscriptFormat.from(job.format))
+            job.copy(transcriptPath = unique.absolutePath)
+        })
     }
 
     private fun inspectAudioChannels(file: File): Int? {
@@ -2700,7 +2714,7 @@ object HeadlessTranscriber {
             return null
         }
 
-        val extractor = MediaExtractor()
+        val extractor = runCatching { MediaExtractor() }.getOrNull() ?: return null
         return try {
             extractor.setDataSource(file.absolutePath)
             findAudioTrack(extractor)
@@ -3203,143 +3217,216 @@ private fun writeStateFileAtomically(file: File, contents: String) {
     }
 }
 
-private fun <T> withStateFileLock(file: File, action: () -> T): T {
+// FileChannel.lock serializes processes, but overlapping locks in one JVM throw instead.
+private val queueMonitor = Any()
+
+private fun <T> withStateFileLock(file: File, action: () -> T): T = synchronized(queueMonitor) {
     val lockFile = File(file.parentFile, ".${file.name}.lock")
     lockFile.parentFile?.mkdirs()
-    return RandomAccessFile(lockFile, "rw").use { lock ->
-        val fileLock = lock.channel.lock()
-        try {
-            action()
-        } finally {
-            fileLock.release()
-        }
+    RandomAccessFile(lockFile, "rw").use { lock ->
+        lock.channel.lock().use { action() }
     }
 }
 
-private class TranscriberState(moduleDir: File) {
+internal class TranscriberState(val moduleDir: File) {
     val stateDir = File(moduleDir, ".state")
     val queueFile = File(stateDir, "transcriber-queue.json")
-    val runtimeFile = File(stateDir, "transcriber-runtime.json")
     val pauseFile = File(stateDir, "transcriber.pause")
     val stopFile = File(stateDir, "transcriber.stop")
     val workDir = File(stateDir, "transcriber-work")
     val queue = TranscriptionQueueStore(queueFile)
-    val runtime = TranscriberRuntimeStore(runtimeFile)
+    val runtime = TranscriberRuntimeStore(File(stateDir, "transcriber-runtime.json"))
+    private val workerLock = File(stateDir, "transcriber-worker.lock")
+    private val operationLock = File(stateDir, "transcriber-operation.lock")
 
-    fun ensure() {
-        stateDir.mkdirs()
-        workDir.mkdirs()
-        queue.ensureExists()
-        runtime.ensureExists()
+    // Probes and worker startup take the queue lock first, so probes never see one another.
+    fun workerRunningLocked(): Boolean {
+        val probe = tryLock(workerLock) ?: return true
+        probe.close()
+        return false
     }
 
-    fun recoverStaleRunningJobs() {
-        queue.update { current ->
-            current.copy(
-                jobs = current.jobs.map { job ->
-                    if (job.status == JobStatus.Running.serializedName) {
-                        job.copy(
-                            status = JobStatus.Queued.serializedName,
-                            progress = 0,
-                            stage = "queued",
-                            startedAt = null,
-                            completedAt = null,
-                            error = null,
-                        )
-                    } else {
-                        job
-                    }
-                },
-            )
+    fun withWorkerOwnership(
+        start: (TranscriptionQueue) -> TranscriptionQueue = { it },
+        action: () -> Unit,
+    ): Boolean {
+        var worker: AutoCloseable? = null
+        var operation: AutoCloseable? = null
+        try {
+            queue.update { current ->
+                worker = tryLock(workerLock) ?: return@update current
+                operation = tryLock(operationLock) ?: throw IOException("Transcriber components are busy")
+                start(current)
+            }
+            if (worker == null) return false
+            action()
+            return true
+        } finally {
+            try {
+                operation?.close()
+            } finally {
+                worker?.close()
+            }
         }
     }
-}
 
-private class TranscriptionQueueStore(private val file: File) {
-    fun ensureExists() {
-        file.parentFile?.mkdirs()
-        if (!file.exists()) {
-            withStateFileLock(file) {
-                if (!file.exists()) {
-                    save(TranscriptionQueue())
+    // Called only with the queue locked and either no worker or a newly acquired lease.
+    fun recoverLocked(current: TranscriptionQueue): TranscriptionQueue {
+        val stopped = stopFile.exists()
+        val paused = pauseFile.exists()
+        val recovered = current.interruptRunning(stopped)
+        val cached = runtime.load()
+        if (paused || stopped || recovered != current ||
+            cached.state in setOf("running", "resuming", "stopping", "paused", "stopped")
+        ) {
+            val state = when {
+                stopped -> "stopped"
+                paused -> "paused"
+                else -> "idle"
+            }
+            val next = TranscriberRuntime(state = state, stage = state)
+            if (cached != next) runtime.save(next)
+        }
+        return recovered
+    }
+
+    fun claimNext(ready: (TranscriptionQueue) -> Boolean): TranscriptionJob? {
+        var claimed: TranscriptionJob? = null
+        queue.update { current ->
+            val index = current.jobs.indexOfFirst { it.status == "queued" }
+            val inactiveState = when {
+                stopFile.exists() -> "stopped"
+                pauseFile.exists() -> "paused"
+                index < 0 -> "idle"
+                !ready(current) -> "blocked"
+                else -> null
+            }
+            if (inactiveState != null) {
+                runtime.save(TranscriberRuntime(state = inactiveState, stage = inactiveState))
+                return@update current
+            }
+            val job = current.jobs[index].copy(
+                status = "running", stage = "preparing", progress = 0,
+                startedAt = Instant.now().toString(), completedAt = null, error = null,
+            )
+            claimed = job
+            runtime.save(
+                TranscriberRuntime(
+                    state = "running", stage = "preparing", activeJobId = job.id,
+                    activeFile = job.recordingPath, progress = 0,
+                ),
+            )
+            current.copy(jobs = current.jobs.toMutableList().apply { this[index] = job })
+        }
+        return claimed
+    }
+
+    fun updateRunning(job: TranscriptionJob, change: (TranscriptionJob) -> TranscriptionJob): Boolean {
+        var owned = false
+        queue.replace(job.id) { current ->
+            if (current.status != "running" || current.startedAt != job.startedAt ||
+                stopFile.exists() || pauseFile.exists()
+            ) {
+                current
+            } else {
+                owned = true
+                change(current)
+            }
+        }
+        return owned
+    }
+
+    companion object {
+        // Avoid opening and closing a second descriptor to a locally held POSIX lock.
+        private val held = mutableSetOf<File>()
+
+        internal fun tryLock(file: File): AutoCloseable? = synchronized(held) {
+            val key = file.canonicalFile
+            if (key in held) return null
+            key.parentFile?.mkdirs()
+            val handle = RandomAccessFile(key, "rw")
+            val lock = try {
+                handle.channel.tryLock()
+            } catch (_: OverlappingFileLockException) {
+                null
+            } catch (e: Throwable) {
+                handle.close()
+                throw e
+            }
+            if (lock == null) {
+                handle.close()
+                return null
+            }
+            held.add(key)
+            AutoCloseable {
+                synchronized(held) {
+                    try {
+                        handle.use { lock.release() }
+                    } finally {
+                        held.remove(key)
+                    }
                 }
             }
         }
     }
+}
 
-    @Synchronized
+private fun TranscriptionQueue.interruptRunning(stopped: Boolean): TranscriptionQueue {
+    if (jobs.none { it.status == "running" }) return this
+    return copy(jobs = jobs.map { job ->
+        when {
+            job.status != "running" -> job
+            stopped -> job.copy(
+                status = "cancelled", stage = "cancelled", error = "Stopped by user",
+                completedAt = Instant.now().toString(),
+            )
+            else -> job.copy(
+                status = "queued", progress = 0, stage = "queued", startedAt = null,
+                completedAt = null, error = null,
+            )
+        }
+    })
+}
+
+internal class TranscriptionQueueStore(private val file: File) {
     fun load(): TranscriptionQueue {
-        ensureExists()
-        return try {
-            HeadlessTranscriberJson.decodeFromString(file.readText())
-        } catch (_: Exception) {
-            TranscriptionQueue()
+        if (Files.notExists(file.toPath())) return TranscriptionQueue()
+        try {
+            val queue = HeadlessTranscriberJson.decodeFromString<TranscriptionQueue>(file.readText())
+            require(queue.jobs.distinctBy { it.id }.size == queue.jobs.size) { "Duplicate job IDs" }
+            return queue
+        } catch (e: Exception) {
+            throw IOException("Cannot read ${file.absolutePath}; queue unchanged. Back it up and restore a valid queue before retrying.", e)
         }
     }
 
-    @Synchronized
-    fun update(transform: (TranscriptionQueue) -> TranscriptionQueue): TranscriptionQueue {
-        ensureExists()
-        return withStateFileLock(file) {
-            val current = try {
-                HeadlessTranscriberJson.decodeFromString<TranscriptionQueue>(file.readText())
-            } catch (_: Exception) {
-                TranscriptionQueue()
-            }
+    fun update(transform: (TranscriptionQueue) -> TranscriptionQueue): TranscriptionQueue =
+        withStateFileLock(file) {
+            val current = load()
             val updated = transform(current)
-            save(updated)
+            if (updated != current || Files.notExists(file.toPath())) {
+                writeStateFileAtomically(file, HeadlessTranscriberJson.encodeToString(updated) + "\n")
+            }
             updated
         }
-    }
 
-    @Synchronized
     fun replace(id: String, transform: (TranscriptionJob) -> TranscriptionJob) {
         update { queue ->
             queue.copy(jobs = queue.jobs.map { if (it.id == id) transform(it) else it })
         }
     }
-
-    private fun save(queue: TranscriptionQueue) {
-        writeStateFileAtomically(file, HeadlessTranscriberJson.encodeToString(queue) + "\n")
-    }
 }
 
-private class TranscriberRuntimeStore(private val file: File) {
-    fun ensureExists() {
-        file.parentFile?.mkdirs()
-        if (!file.exists()) {
-            save(TranscriberRuntime())
-        }
+// Runtime is a cache. All writers already hold the queue lock.
+internal class TranscriberRuntimeStore(private val file: File) {
+    fun load(): TranscriberRuntime = try {
+        HeadlessTranscriberJson.decodeFromString(file.readText())
+    } catch (_: Exception) {
+        TranscriberRuntime()
     }
 
-    @Synchronized
-    fun load(): TranscriberRuntime {
-        ensureExists()
-        return try {
-            HeadlessTranscriberJson.decodeFromString(file.readText())
-        } catch (_: Exception) {
-            TranscriberRuntime()
-        }
-    }
-
-    @Synchronized
     fun save(runtime: TranscriberRuntime) {
-        withStateFileLock(file) {
-            writeStateFileAtomically(file, HeadlessTranscriberJson.encodeToString(runtime) + "\n")
-        }
-    }
-
-    @Synchronized
-    fun update(transform: (TranscriberRuntime) -> TranscriberRuntime) {
-        ensureExists()
-        withStateFileLock(file) {
-            val current = try {
-                HeadlessTranscriberJson.decodeFromString<TranscriberRuntime>(file.readText())
-            } catch (_: Exception) {
-                TranscriberRuntime()
-            }
-            writeStateFileAtomically(file, HeadlessTranscriberJson.encodeToString(transform(current)) + "\n")
-        }
+        writeStateFileAtomically(file, HeadlessTranscriberJson.encodeToString(runtime) + "\n")
     }
 }
 
@@ -3389,6 +3476,7 @@ private class TranscriberNotifier(private val enabled: Boolean) {
 
 @Serializable
 data class TranscriptionQueue(
+    @kotlinx.serialization.Required
     val jobs: List<TranscriptionJob> = emptyList(),
 )
 
@@ -3434,6 +3522,8 @@ data class TranscriberStatus(
     val runtime: TranscriberRuntime,
     val paused: Boolean,
     val stopRequested: Boolean,
+    val workerRunning: Boolean = false,
+    val queueReady: Boolean = false,
 )
 
 @Serializable
@@ -3463,6 +3553,8 @@ data class RecordingCandidate(
     val selectedTranscriptPath: String = "",
     val selectedTranscriptExists: Boolean,
     val audioFormat: String = "",
+    val durationSeconds: Double? = null,
+    val direction: String? = null,
 )
 
 @Serializable
@@ -3664,12 +3756,14 @@ private enum class JobStatus(val serializedName: String) {
 }
 
 private enum class ConflictPolicy {
+    Preview,
     Overwrite,
     Skip,
     Cancel;
 
     companion object {
         fun from(value: String): ConflictPolicy = when (value.lowercase(Locale.ROOT)) {
+            "preview" -> Preview
             "overwrite" -> Overwrite
             "skip" -> Skip
             "cancel" -> Cancel

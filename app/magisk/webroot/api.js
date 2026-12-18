@@ -51,7 +51,6 @@ function parseSnapshot(text) {
     return {
         meta: parseKeyValues(content("META")),
         status: parseKeyValues(content("STATUS")),
-        recordingLog: parseJson(content("RECORDING_LOG"), []),
         transcriber: parseJson(content("TRANSCRIBER"), null),
         components: parseKeyValues(content("COMPONENTS")),
         recordings: parseJson(content("RECORDINGS"), null),
