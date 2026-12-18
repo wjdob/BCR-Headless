@@ -3,3 +3,4 @@ app/magisk/update-binary text eol=lf
 app/magisk/updater-script text eol=lf
 app/magisk/skip_mount text eol=lf
 scripts/*.env text eol=lf
+scripts/fixtures/shell/* text eol=lf

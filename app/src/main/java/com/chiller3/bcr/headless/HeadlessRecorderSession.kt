@@ -11,6 +11,7 @@ import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.system.Os
 import com.chiller3.bcr.format.Encoder
+import com.chiller3.bcr.format.Format
 import com.chiller3.bcr.output.CallDirection
 import java.io.File
 import java.io.FileOutputStream
@@ -65,11 +66,12 @@ class HeadlessRecorderSession(
 
             startedAt = ZonedDateTime.now()
             val stem = buildFileStem(startedAt)
-            outputFile = reserveOutputFile(stem)
+            val (selectedFormat, encoderFormat) = recordingFormat.resolve()
+            outputFile = reserveOutputFile(stem, selectedFormat.extension)
             println("Recorder session started: output=${outputFile.absolutePath}")
 
             val info = FileOutputStream(outputFile).use { stream ->
-                val recordingInfo = recordUntilStop(stream.fd)
+                val recordingInfo = recordUntilStop(stream.fd, encoderFormat)
                 Os.fsync(stream.fd)
                 recordingInfo
             }
@@ -128,10 +130,9 @@ class HeadlessRecorderSession(
     }
 
     @SuppressLint("MissingPermission")
-    private fun recordUntilStop(fd: java.io.FileDescriptor): RecordingInfo {
+    private fun recordUntilStop(fd: java.io.FileDescriptor, encoderFormat: Format): RecordingInfo {
         AndroidProcess.setThreadPriority(AndroidProcess.THREAD_PRIORITY_URGENT_AUDIO)
 
-        val encoderFormat = recordingFormat.newFormat()
         val sampleRate = encoderFormat.sampleRateInfo.default
         val recordingInput = createAudioRecord(stereoEnabled, sampleRate)
         val audioRecord = recordingInput.audioRecord
@@ -267,14 +268,14 @@ class HeadlessRecorderSession(
         return "${TIMESTAMP_FORMAT.format(timestamp)}_${suffix}"
     }
 
-    private fun reserveOutputFile(stem: String): File {
+    private fun reserveOutputFile(stem: String, extension: String): File {
         if (!outputDir.exists() && !outputDir.mkdirs()) {
             throw IOException("Unable to create output directory: ${outputDir.absolutePath}")
         }
 
         for (attempt in 0..9_999) {
             val collisionSuffix = if (attempt == 0) "" else "-${attempt + 1}"
-            val candidate = File(outputDir, "$stem$collisionSuffix.${recordingFormat.extension}")
+            val candidate = File(outputDir, "$stem$collisionSuffix.$extension")
             if (candidate.createNewFile()) {
                 return candidate
             }

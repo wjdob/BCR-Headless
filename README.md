@@ -92,6 +92,13 @@ The Recorder view presents daemon health, active recording state, detected
 capture support, output health, free space, and the latest recording before its
 editable settings.
 
+If a recording format is greyed out, refresh **Recorder** after the phone
+finishes starting. This checks the encoders without opening the call input.
+For details, select **Diagnostics > Run probe** and look for
+`recording.available_formats`, `recording.format.opus.error` or `recording.format.aac.error`.
+If the selected encoder is unavailable when a call starts, the recorder uses
+WAV for that call and keeps your preference for the next one.
+
 ### Library
 
 <img src="app/images/webui-library.png" alt="Searchable recording library" width="720" />

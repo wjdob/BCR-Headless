@@ -157,31 +157,52 @@ status_value_from_blob() {
     printf '%s\n' "${blob}" | awk -F= -v target="${key}" '$1 == target { print substr($0, length($1) + 2); exit }'
 }
 
+cache_recording_formats() {
+    format_probe_failed=0
+    probed_formats=$(status_value_from_blob recording.available_formats "$1")
+    # The helper emits enum order, not container extensions. Never replace a
+    # previous result with missing or malformed helper output.
+    case "${probed_formats}" in
+        wav|wav,opus|wav,aac|wav,opus,aac)
+            if [ "${probed_formats}" != "$(config_get_or_default recording.available_formats '')" ]; then
+                config_set recording.available_formats "${probed_formats}"
+            fi
+            ;;
+        *)
+            format_probe_failed=1
+            ;;
+    esac
+}
+
+refresh_recording_formats() {
+    # Recheck partial results, including the WAV-only fallback saved by v1.3.0.
+    # This probe never opens VOICE_CALL and only runs on the Recorder view.
+    if [ "$(config_get_or_default recording.available_formats '')" = wav,opus,aac ]; then
+        return
+    fi
+    if format_output=$(run_helper_foreground recording-formats 2>/dev/null); then
+        cache_recording_formats "${format_output}"
+    else
+        format_probe_failed=1
+    fi
+}
+
 cache_recording_capability_probe() {
     if [ ! -f "${helper_apk}" ]; then
         config_set recording.detected_mode stereo
         config_set recording.voice_call_stereo_supported 1
         config_set recording.voice_call_probe_status helper_missing
         config_set recording.voice_call_probe_note "Helper APK missing; assuming stereo until probed later"
-        config_set recording.available_formats wav
+        format_probe_failed=1
         return
     fi
 
     probe_output=$(run_helper_foreground recording-capability 2>/dev/null || true)
-    available_formats=$(status_value_from_blob recording.available_formats "${probe_output}")
+    cache_recording_formats "${probe_output}"
     detected_mode=$(status_value_from_blob recording.detected_mode "${probe_output}")
     stereo_supported=$(status_value_from_blob recording.voice_call_stereo_supported "${probe_output}")
     probe_status=$(status_value_from_blob recording.voice_call_probe_status "${probe_output}")
     probe_note=$(status_value_from_blob recording.voice_call_probe_note "${probe_output}")
-
-    case "${available_formats}" in
-        *wav*)
-            config_set recording.available_formats "${available_formats}"
-            ;;
-        *)
-            config_set recording.available_formats wav
-            ;;
-    esac
 
     case "${detected_mode}" in
         stereo|mono)
@@ -243,20 +264,10 @@ ensure_defaults() {
             config_set recording.stereo 1
         fi
     fi
-    if ! config_get recording.format >/dev/null 2>&1; then
-        config_set recording.format wav
-    fi
-    if ! config_get recording.available_formats >/dev/null 2>&1; then
-        cache_recording_capability_probe
-    fi
-    current_recording_format=$(config_get_or_default recording.format wav)
-    available_recording_formats=$(config_get_or_default recording.available_formats wav)
-    case ",${available_recording_formats}," in
-        *",${current_recording_format},"*)
-            ;;
-        *)
-            config_set recording.format wav
-            ;;
+    # A temporary encoder failure must not change the user's preference.
+    case "$(config_get_or_default recording.format '')" in
+        wav|opus|aac) ;;
+        *) config_set recording.format wav ;;
     esac
     if ! config_get debug.enabled >/dev/null 2>&1; then
         config_set debug.enabled 0
@@ -914,6 +925,7 @@ print_status() {
     echo "recording.stereo=$(bool_string config_is_enabled recording.stereo 1)"
     echo "recording.format=$(config_get_or_default recording.format wav)"
     echo "recording.available_formats=$(config_get_or_default recording.available_formats wav)"
+    echo "recording.format_probe_failed=${format_probe_failed:-0}"
     echo "recording.detected_mode=$(config_get_or_default recording.detected_mode stereo)"
     echo "recording.voice_call_stereo_supported=$(config_get_or_default recording.voice_call_stereo_supported 1)"
     echo "recording.voice_call_probe_status=$(config_get_or_default recording.voice_call_probe_status assumed_stereo)"

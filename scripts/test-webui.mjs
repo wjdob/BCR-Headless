@@ -28,6 +28,11 @@ assert.match(html, /<details id="recorder-settings"[^>]*>/, "Recorder settings s
 assert.doesNotMatch(html, /<details id="recorder-settings"[^>]*\sopen(?:\s|>)/, "Recorder settings should start collapsed");
 assert.ok(app.includes("queueAction: true"), "Recording rows should expose inline transcription queue actions");
 assert.equal(MOCK_SCENARIO, "default");
+const recorder = await mockSnapshot("recorder", {});
+const formatMenu = html.match(/<select id="recording-format">([\s\S]*?)<\/select>/)[1];
+const formatKeys = [...formatMenu.matchAll(/<option value="([^"]+)"/g)].map((match) => match[1]);
+assert.deepEqual(formatKeys, ["wav", "opus", "aac"]);
+assert.equal(recorder.status["recording.available_formats"], formatKeys.join(","));
 for (const scenario of ["empty", "download", "failure", "debug"]) {
     assert.ok(fs.readFileSync(path.join(webroot, "mock-api.js"), "utf8").includes(`MOCK_SCENARIO === "${scenario}"`));
 }

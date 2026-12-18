@@ -43,6 +43,9 @@ case "${command}" in
         sort_order="${7:-newest}"
         channel_filter="${8:-all}"
         load_transcriber_context
+        if [ "${view}" = recorder ]; then
+            refresh_recording_formats
+        fi
 
         echo "@@META"
         echo "snapshot.view=${view}"

@@ -36,18 +36,37 @@ enum class HeadlessRecordingFormat(
     ),
     ;
 
-    fun newFormat(): Format = factory()
-
-    fun isAvailable(): Boolean = runCatching { newFormat() }.isSuccess
+    // Resolve the requested encoder once per call, before choosing the file extension.
+    // The daemon can start before Android's media services are ready.
+    fun resolve(): Pair<HeadlessRecordingFormat, Format> = try {
+        this to factory()
+    } catch (e: Exception) {
+        if (this == Wave) throw e
+        System.err.println("$label unavailable, using WAV/PCM: $e")
+        Wave to WaveFormat
+    }
 
     companion object {
-        fun available(): List<HeadlessRecordingFormat> = entries.filter { it.isAvailable() }
-
-        fun availableConfigValues(): List<String> = available().map { it.configValue }
+        internal fun probe(
+            checkEncoder: (HeadlessRecordingFormat) -> Unit = { it.factory() },
+        ): List<String> = buildList {
+            val supported = mutableListOf(Wave.configValue)
+            for (format in entries) {
+                if (format == Wave) continue
+                try {
+                    checkEncoder(format)
+                    supported.add(format.configValue)
+                } catch (e: Exception) {
+                    val error = e.toString().lineSequence().first()
+                    add("recording.format.${format.configValue}.error=$error")
+                }
+            }
+            add("recording.available_formats=${supported.joinToString(",")}")
+        }
 
         fun fromConfigValue(value: String?): HeadlessRecordingFormat {
             val normalized = value?.trim()?.lowercase()
-            return available().firstOrNull { it.configValue == normalized } ?: Wave
+            return entries.firstOrNull { it.configValue == normalized } ?: Wave
         }
     }
 }

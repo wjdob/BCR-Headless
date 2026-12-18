@@ -1,3 +1,10 @@
+### Unreleased
+
+- Fixed [#1](https://github.com/wjdob/BCR-Headless/issues/1): Recorder retries
+  incomplete encoder checks independently of call capture. A failed boot-time
+  check no longer permanently disables OGG/Opus or M4A/AAC, or resets a saved
+  recording format. Diagnostics now reports individual encoder errors.
+
 ### Version 1.3.0
 
 - Removed eager audio-channel inspection from normal recording listings, making

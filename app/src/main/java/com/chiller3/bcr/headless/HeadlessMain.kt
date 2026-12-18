@@ -30,6 +30,7 @@ object HeadlessMain {
             "daemon" -> runDaemon(args)
             "probe" -> runProbe(args)
             "recording-capability" -> runRecordingCapability()
+            "recording-formats" -> HeadlessRecordingFormat.probe().forEach(::println)
             "open-output-dir" -> runOpenOutputDir(args)
             "open-recording" -> runOpenRecording(args)
             "transcriber" -> HeadlessTranscriber.run(args.drop(1).toTypedArray())
@@ -77,6 +78,7 @@ object HeadlessMain {
 
         val moduleDir = File(args[1])
         val outputDir = File(args[2])
+        HeadlessRecordingFormat.probe().forEach(::println)
         val context = getSystemContext()
         val telephonyManager = context.getSystemService(TelephonyManager::class.java)
         val telecomManager = context.getSystemService(TelecomManager::class.java)
@@ -118,13 +120,26 @@ object HeadlessMain {
         println("voice_call.min_buffer=${minBuffer}")
     }
 
-    private fun runRecordingCapability() {
-        val capability = HeadlessRecorderSession.probeVoiceCallCapability(preferStereo = true)
-        println("recording.voice_call_stereo_supported=${if (capability.stereoSupported) 1 else 0}")
-        println("recording.detected_mode=${capability.detectedMode}")
-        println("recording.voice_call_probe_status=${capability.status}")
-        println("recording.voice_call_probe_note=${capability.note}")
-        println("recording.available_formats=${HeadlessRecordingFormat.availableConfigValues().joinToString(",")}")
+    internal fun runRecordingCapability(
+        formats: List<String> = HeadlessRecordingFormat.probe(),
+        probeInput: () -> HeadlessRecorderSession.VoiceCallCapability = {
+            HeadlessRecorderSession.probeVoiceCallCapability(preferStereo = true)
+        },
+        emit: (String) -> Unit = ::println,
+    ) {
+        // Output encoders are independent of whether VOICE_CALL is available right now.
+        formats.forEach(emit)
+        val capability = try {
+            probeInput()
+        } catch (_: Exception) {
+            emit("recording.voice_call_probe_status=unavailable")
+            emit("recording.voice_call_probe_note=Call audio could not be checked. Stereo will be tried first.")
+            return
+        }
+        emit("recording.voice_call_stereo_supported=${if (capability.stereoSupported) 1 else 0}")
+        emit("recording.detected_mode=${capability.detectedMode}")
+        emit("recording.voice_call_probe_status=${capability.status}")
+        emit("recording.voice_call_probe_note=${capability.note}")
     }
 
     private fun runOpenOutputDir(args: Array<String>) {

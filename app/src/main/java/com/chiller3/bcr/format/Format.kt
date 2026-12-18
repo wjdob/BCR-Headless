@@ -124,7 +124,6 @@ sealed class Format {
 
             formats
         }
-        private val default: Format = all.first()
 
         /** Find output format by name. */
         fun getByName(name: String): Format? = all.find { it.name == name }
@@ -144,7 +143,7 @@ sealed class Format {
          */
         fun fromPreferences(prefs: Preferences): SavedFormat {
             // Use the saved format if it is (still) valid.
-            val format = prefs.format ?: default
+            val format = prefs.format ?: all.first()
 
             // Convert the saved value to the nearest valid value (eg. in case the bitrate range is
             // changed in a future version).

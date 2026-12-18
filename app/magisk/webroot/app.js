@@ -177,7 +177,10 @@ function applySnapshot(view, snapshot, forceForm) {
     renderGlobalStatus();
     if (forceForm || !appState.dirtySections.has("recorder")) populateRecorderForm();
     if (forceForm || !appState.dirtySections.has("transcriber")) populateTranscriberForm();
-    if (view === "recorder") renderRecorder();
+    if (view === "recorder") {
+        renderRecorder();
+        updateRecordingFormats();
+    }
     if (view === "library") renderLibrary();
     if (view === "transcriber") renderTranscriber();
     if (view === "diagnostics") renderDiagnostics();
@@ -220,15 +223,30 @@ function populateRecorderForm() {
     $("#recording-log-enabled").checked = status["recording.log_enabled"] !== "0";
     const radio = $(`input[name="recording-mode"][value="${currentMode(status)}"]`);
     if (radio) radio.checked = true;
-    const format = status["recording.format"] || "wav";
-    const available = new Set((status["recording.available_formats"] || "wav").split(",").map((item) => item.trim()));
-    for (const option of $("#recording-format").options) option.disabled = !available.has(option.value);
-    $("#recording-format").value = format;
+    $("#recording-format").value = status["recording.format"] || "wav";
     $("#output-dir").value = status["output.dir"] || DEFAULT_OUTPUT_DIR;
     $("#min-duration").value = status["recording.min_duration"] || "0";
     const supported = status["recording.voice_call_stereo_supported"] === "1";
     const note = status["recording.voice_call_probe_note"] || "Capability check is not available.";
-    $("#recording-mode-note").textContent = `${supported ? "Stereo detected" : "Mono fallback detected"}. ${note}`;
+    const confirmed = ["supported", "stereo_available", "mono_fallback_only"].includes(status["recording.voice_call_probe_status"]);
+    $("#recording-mode-note").textContent = confirmed ? `${supported ? "Stereo detected" : "Mono fallback detected"}. ${note}` : note;
+}
+
+function updateRecordingFormats() {
+    const status = appState.status;
+    const select = $("#recording-format");
+    const available = new Set((status["recording.available_formats"] || "wav").split(",").map((item) => item.trim()));
+    for (const option of select.options) option.disabled = !available.has(option.value);
+    const note = $("#recording-format-note");
+    if (status["recording.format_probe_failed"] === "1") {
+        note.textContent = "Could not check recording formats. Refresh Recorder to retry.";
+    } else if (!available.has(select.value)) {
+        note.textContent = "Selected format unavailable. Calls will use WAV until it is available.";
+    } else if ([...select.options].some((option) => option.disabled)) {
+        note.textContent = "Some formats are unavailable. Run the probe in Diagnostics for details.";
+    } else {
+        note.textContent = "WAV is the most compatible transcription source.";
+    }
 }
 
 function recordingLogFor(path) {
@@ -810,6 +828,7 @@ function bindEvents() {
 
     const recorderFields = ["#recording-enabled", "#recording-log-enabled", "#recording-format", "#output-dir", "#min-duration"];
     for (const selector of recorderFields) $(selector).addEventListener("input", () => markSettingsDirty("recorder"));
+    $("#recording-format").addEventListener("change", updateRecordingFormats);
     for (const radio of $$("input[name='recording-mode']")) radio.addEventListener("change", () => markSettingsDirty("recorder"));
     const transcriberFields = ["#transcriber-enabled", "#transcriber-output-dir", "#transcriber-language", "#transcriber-speaker-self-name", "#transcriber-speaker-remote-name", "#transcriber-output-format", "#transcriber-model-preset"];
     for (const selector of transcriberFields) $(selector).addEventListener("input", () => markSettingsDirty("transcriber"));

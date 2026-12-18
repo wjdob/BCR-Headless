@@ -25,6 +25,7 @@ prepare_module() {
     module_dir=${1}
     mkdir -p "${module_dir}/tools" "${module_dir}/.state" "${module_dir}/.config"
     cp "${root_dir}/app/magisk/action.sh" "${module_dir}/action.sh"
+    cp "${root_dir}/app/magisk/post-fs-data.sh" "${module_dir}/post-fs-data.sh"
     cp "${root_dir}/app/magisk/module_common.sh" "${module_dir}/module_common.sh"
     cp "${root_dir}/app/magisk/customize.sh" "${module_dir}/customize.sh"
     touch "${module_dir}/tools/bcr-headless.apk"
@@ -38,16 +39,21 @@ fake_bin="${temp_dir}/bin"
 mkdir -p "${fake_bin}"
 cat > "${fake_bin}/app_process" <<EOF
 #!/usr/bin/env bash
+printf '%s\n' "\$3" >> "${temp_dir}/helper-calls"
 case " \$* " in
     *" transcriber status "*) cat "${fixtures_dir}/transcriber-status.json" ;;
     *" transcriber library "*) cat "${fixtures_dir}/library-page.json" ;;
     *" recording-capability "*)
         printf '%s\n' \
-            'recording.available_formats=wav,ogg,m4a' \
+            'recording.available_formats=wav,opus,aac' \
             'recording.detected_mode=stereo' \
             'recording.voice_call_stereo_supported=1' \
             'recording.voice_call_probe_status=supported' \
             'recording.voice_call_probe_note=Stereo capture available'
+        ;;
+    *" recording-formats "*)
+        [[ "\${TEST_FORMATS:-}" != fail ]] || exit 1
+        printf 'recording.available_formats=%s\n' "\${TEST_FORMATS:-wav,opus,aac}"
         ;;
     *) printf 'unexpected helper command: %s\n' "\$*" >&2; exit 2 ;;
 esac
@@ -79,6 +85,8 @@ config_value=$(PATH="${config_bin}:${fake_bin}:${PATH}" sh "${config_module}/act
 runtime_module="${temp_dir}/runtime-module"
 media_dir="${temp_dir}/media"
 prepare_module "${runtime_module}"
+PATH="${fake_bin}:${PATH}" sh "${runtime_module}/post-fs-data.sh"
+[[ ! -s "${temp_dir}/helper-calls" ]] || fail 'post-fs-data launched an Android helper before Zygote'
 mkdir -p "${media_dir}/transcripts"
 printf '%s' "${media_dir}" > "${runtime_module}/.config/output.dir"
 printf '%s' "${media_dir}/transcripts" > "${runtime_module}/.config/transcriber.output_dir"
@@ -92,6 +100,35 @@ grep '^@@' "${snapshot_output}" > "${temp_dir}/snapshot.sections"
 diff -u "${fixtures_dir}/ui-snapshot.sections" "${temp_dir}/snapshot.sections"
 assert_contains "${snapshot_output}" 'component.whisper_cli.status=ready'
 assert_contains "${snapshot_output}" '"selectedTranscriptExists": true,'
+assert_contains "${snapshot_output}" 'recording.available_formats=wav,opus,aac'
+
+# Simulate a preserved v1.3.0 cache after an unsuccessful boot-time probe.
+printf 'wav' > "${runtime_module}/.config/recording.available_formats"
+printf 'aac' > "${runtime_module}/.config/recording.format"
+printf '0' > "${runtime_module}/.config/recording.stereo"
+recorder_output="${temp_dir}/recorder.txt"
+recorder_snapshot() {
+    TEST_FORMATS="$1" PATH="${fake_bin}:${PATH}" sh "${runtime_module}/action.sh" \
+        ui-snapshot recorder > "${recorder_output}"
+    assert_contains "${recorder_output}" 'recording.format=aac'
+    assert_contains "${recorder_output}" 'recording.stereo=0'
+}
+recorder_snapshot wav,aac
+assert_contains "${recorder_output}" 'recording.available_formats=wav,aac'
+recorder_snapshot fail
+assert_contains "${recorder_output}" 'recording.available_formats=wav,aac'
+assert_contains "${recorder_output}" 'recording.format_probe_failed=1'
+recorder_snapshot wav,ogg,m4a
+assert_contains "${recorder_output}" 'recording.available_formats=wav,aac'
+assert_contains "${recorder_output}" 'recording.format_probe_failed=1'
+recorder_snapshot wav,opus,aac
+assert_contains "${recorder_output}" 'recording.available_formats=wav,opus,aac'
+assert_contains "${recorder_output}" 'recording.format_probe_failed=0'
+recorder_snapshot fail
+assert_contains "${recorder_output}" 'recording.available_formats=wav,opus,aac'
+assert_contains "${recorder_output}" 'recording.format_probe_failed=0'
+[[ $(grep -c '^recording-capability$' "${temp_dir}/helper-calls") == 1 ]] || fail 'format refresh reopened call audio'
+[[ $(grep -c '^recording-formats$' "${temp_dir}/helper-calls") == 4 ]] || fail 'unexpected encoder probe count'
 
 while IFS= read -r expected; do
     assert_contains "${snapshot_output}" "${expected}"
