@@ -5,12 +5,30 @@
 [![latest release badge](https://img.shields.io/github/v/release/wjdob/BCR-Headless?sort=semver)](https://github.com/wjdob/BCR-Headless/releases/latest)
 [![license badge](https://img.shields.io/github/license/wjdob/BCR-Headless)](./LICENSE)
 
-BCR Headless records calls on rooted Android devices with Magisk or KernelSU.
-Manage recordings in the module WebUI without installing a separate recorder
-app. Optional transcription runs on your phone without uploading your calls.
+BCR Headless is a call recording module for rooted Android devices running
+Magisk or KernelSU. Based on [BCR](https://github.com/chenxiaolong/BCR) by
+Andrew Gunnerson, it runs in the background and is managed through a WebUI
+instead of a standalone Android application.
 
-[Download the latest release](https://github.com/wjdob/BCR-Headless/releases/latest) |
-[Changelog](./CHANGELOG.md) | [Troubleshooting](#troubleshooting)
+It also supports offline call transcription using
+[whisper.cpp](https://github.com/ggml-org/whisper.cpp).
+
+[Download latest release](https://github.com/wjdob/BCR-Headless/releases/latest) |
+[Changelog](./CHANGELOG.md) |
+[Report an issue](https://github.com/wjdob/BCR-Headless/issues)
+
+## Features
+
+- Automatic recording of incoming and outgoing calls
+- Stereo recording with mono fallback
+- WAV/PCM, OGG/Opus and M4A/AAC recording formats
+- Configurable recording quality, minimum duration and output directory
+- Recording library with search, playback and transcript previews
+- Optional offline transcription with speaker labels and timestamps
+- TXT, DOCX, SRT, VTT and JSON transcript formats
+- Light and dark themes
+
+## Screenshots
 
 <p>
   <img src="app/images/webui-recorder.png" alt="Recorder view" width="210" />
@@ -19,170 +37,285 @@ app. Optional transcription runs on your phone without uploading your calls.
   <img src="app/images/webui-diagnostics.png" alt="Diagnostics view" width="210" />
 </p>
 
-## Features
+## Requirements
 
-- Record supported calls in stereo or mono. Choose WAV/PCM, OGG/Opus or M4A/AAC.
-- Set the recording folder, minimum call duration and audio quality.
-- Search recordings, filter by transcript status and select across pages.
-- Transcribe calls offline with timestamps and custom speaker names.
-- Export transcripts as TXT, DOCX, SRT, VTT or JSON.
+- A rooted Android device with Magisk or KernelSU
+- A compatible WebUI application, such as KSUWebUI, if using Magisk
+- A device and ROM that support call recording
 
 ## Installation
 
-1. Download the module ZIP from the [latest release](https://github.com/wjdob/BCR-Headless/releases/latest).
-   Choose the file ending in `-headless.zip`, not the source code.
-2. Install the ZIP in Magisk or KernelSU and reboot.
-3. Open BCR Headless in KernelSU's WebUI or a compatible WebUI app such as
-   KSUWebUI for Magisk.
-4. Open **Recorder > Recorder settings**, turn on **Recording** and save.
-   Recording is off by default on new installations.
+1. Download the ZIP ending in `-headless.zip` from the [latest release](https://github.com/wjdob/BCR-Headless/releases/latest).
+2. Install the ZIP through Magisk or KernelSU and reboot.
+3. Open BCR Headless in your WebUI.
+4. Under **Recorder > Recorder settings**, enable **Recording** and select **Save changes**.
 
-**Updating:** Install the new ZIP over the existing module and reboot. Keep
-enough free space for a temporary copy of any downloaded transcription models.
-Updates preserve settings, recording history, queued jobs, downloaded components
-and existing files.
+Recording is off by default on a fresh installation.
 
-| Files | Default folder |
+I recommend making a short test call and checking that you can hear both
+sides of the conversation before relying on the recorder.
+
+### Updating
+
+Install the new ZIP over the existing module and reboot. There's no need
+to uninstall the previous version.
+
+Updates preserve your settings, recordings, transcripts, recording history,
+transcription queue and downloaded models. If you've installed transcription
+models, leave enough free space for a temporary copy during the update.
+
+## Recording
+
+### Stereo and mono
+
+BCR Headless uses stereo by default when your device supports it. On
+compatible devices, each side of the conversation is recorded on a separate
+channel. This also helps the transcriber tell the two speakers apart.
+
+If one side of the call is missing, unusually quiet or distorted, change
+**Capture mode** to **Mono fallback** and try another test call.
+
+### Recording formats
+
+| Format | Description |
+| --- | --- |
+| **WAV/PCM** | Uncompressed audio. The default recording format. |
+| **OGG/Opus** | Efficient compression, particularly well suited to speech. |
+| **M4A/AAC** | Compressed audio with broad playback compatibility. |
+
+The available formats depend on your device's audio encoders.
+
+### Recording quality
+
+OGG/Opus and M4A/AAC each remember their own quality setting.
+
+| Quality | OGG/Opus | M4A/AAC |
+| --- | ---: | ---: |
+| Storage saver | 12 kbps | 24 kbps |
+| Balanced | 24 kbps | 48 kbps |
+| High (default) | 48 kbps | 64 kbps |
+| Custom | 6 to 255 kbps | 24 to 128 kbps |
+
+These bitrates are per channel. At the same quality, stereo recordings use
+roughly twice as much space as mono recordings. **Recording quality** shows
+the estimated storage per hour.
+
+**Balanced** is a good starting point for everyday calls if storage is a concern.
+
+### Storage
+
+| Content | Default directory |
 | --- | --- |
 | Recordings | `/sdcard/Recordings/BCRHeadless` |
 | Transcripts | `/sdcard/Recordings/BCRHeadless/transcripts` |
 
-You can change either folder independently. Use a full path starting with `/`.
+You can change either directory independently in the WebUI. Use a full path
+starting with `/`.
 
-## WebUI
+To discard short calls, set **Minimum duration** in seconds. Leave it at
+`0` to keep all recordings.
 
-### Recorder
+Changes to recorder settings made during a call take effect once the call ends.
 
-<img src="app/images/webui-recorder.png" alt="Recorder health and settings" width="720" />
+## Recording Library
 
-Check recording status, available storage and the last recording. Expand
-**Recorder settings** to change how calls are recorded. Changes saved during
-a call take effect after the recording finishes.
+The **Library** lists recordings in your recording directory. You can search
+by filename, sort by date or file size, and filter by transcript status.
 
-**Capture mode:** Stereo is preferred when supported. If one side of a call
-is missing or distorted, try **Mono fallback**.
+Play a recording, preview its transcript or select several calls and tap
+**Queue**. Your selection carries over between pages.
 
-**Recording format:** WAV/PCM is the default. Choose OGG/Opus or M4A/AAC
-to reduce file size. Each format remembers its own **Recording quality**.
-The estimated storage per hour updates as you change quality or capture mode.
+Enable **Recording history** in **Recorder settings** to see the direction
+and duration of new calls.
 
-| Quality | OGG/Opus (kbps per channel) | M4A/AAC (kbps per channel) |
-| --- | ---: | ---: |
-| Storage saver | 12 | 24 |
-| Balanced | 24 | 48 |
-| High (default) | 48 | 64 |
-| Custom | 6 to 255 | 24 to 128 |
+## Offline Transcription
 
-Stereo uses roughly twice the space of mono at the same quality. If your
-device rejects a custom bitrate, the recorder retries at **High** for that
-call. Changing the format or quality does not convert existing recordings.
+BCR Headless uses whisper.cpp to transcribe calls on your device. You'll
+need an internet connection to download the components during setup.
+After that, transcription works offline.
 
-### Library
+### Getting started
 
-<img src="app/images/webui-library.png" alt="Searchable recording library" width="720" />
+1. Open **Transcribe > Transcriber settings** and enable **Transcriber**.
+2. Choose the language spoken in your recordings and the transcript format, then select **Save changes**.
+3. Under **Components**, select **Prepare**.
+4. Choose **Stereo** or **Mono fallback** to match the recordings you want to transcribe.
+5. Once the components are ready, select your recordings and tap **Add selected**.
+6. Select **Start queue**.
 
-Search, sort and play recordings, or filter by transcript status to find
-calls that still need transcription. You can preview existing transcripts
-and add recordings to the queue across multiple pages. Skipped recordings
-stay selected so you can resolve any conflicts.
+### Speaker separation
 
-Turn on **Recording history** in Recorder settings to see call direction
-and duration for new recordings.
+**Stereo**
 
-### Transcribe
+When each side of the conversation has its own audio channel, BCR Headless
+uses those channels to label the speakers. The default names are
+`Speaker A` for your side and `Speaker B` for the other side. You can change
+both names in **Transcriber settings**.
 
-<img src="app/images/webui-transcribe.png" alt="Transcriber activity and queue" width="720" />
+**Mono fallback**
 
-1. Open **Transcriber settings**, enable **Transcriber**, choose the source
-   language and transcript format, then save.
-2. Under **Components**, select **Prepare**. Choose the option that matches
-   the recordings you want to transcribe.
-3. Add recordings from **Library** or **Transcribe**, then select **Start queue**.
-   Adding files alone does not start transcription.
+Mono recordings contain both sides of the conversation on a single channel.
+BCR Headless uses [TinyDiarize](https://github.com/akashmjn/tinydiarize)
+to estimate when the speaker changes. The included model supports English only.
 
-The queue shows progress and estimated time remaining. You can reorder,
-retry or remove jobs. **Pause** keeps the current recording in the queue;
-**Resume** restarts it from the beginning. **Stop** cancels the current job.
-Interrupted jobs do not replace existing transcripts with partial files.
+If your library contains both stereo and mono recordings, run **Prepare**
+once for each option.
 
-#### Transcriber Components
+### Language and model selection
 
-An internet connection is needed to download the components. After setup,
-transcription runs offline with whisper.cpp.
+English is the default language. For stereo recordings in another language,
+choose a multilingual Whisper model and set **Source language** to the
+language spoken in the call.
 
-- **Stereo** uses the selected Whisper model and labels each side of the call
-  by its audio channel. Choose a multilingual model for languages other than English.
-- **Mono fallback** uses an English-only TinyDiarize model to estimate
-  when the speaker changes in a single audio channel.
+| Model | Language support |
+| --- | --- |
+| Base English | English |
+| Base multilingual | Multiple languages |
+| Small English | English |
+| Small multilingual | Multiple languages |
 
-For a mix of stereo and mono recordings, run **Prepare** once for each option.
-Switching models keeps previous downloads. Wait for jobs and downloads to
-finish before removing components.
+The Small models generally produce more accurate transcripts but take
+longer to run and require more storage and memory.
 
-### Diagnostics
+### Transcript formats
 
-<img src="app/images/webui-diagnostics.png" alt="On-demand diagnostics" width="720" />
+| Format | Intended use |
+| --- | --- |
+| TXT | Plain text |
+| DOCX | Editable Word document |
+| SRT | SubRip subtitles |
+| VTT | WebVTT subtitles |
+| JSON | Structured transcript data |
 
-Use **Run probe** to check device support. **Debug tracking** is off by
-default. Enable it only while troubleshooting and turn it off afterward.
+Transcripts include timestamps and speaker labels. Here's an excerpt from
+an example stereo transcript in plain text:
+
+```text
+[00:00:02.000 --> 00:00:02.800] Speaker A: Hello?
+[00:00:04.000 --> 00:00:07.500] Speaker B: Hi, are you still available this afternoon?
+[00:00:08.000 --> 00:00:11.200] Speaker A: Yes, anytime after three should work.
+[00:00:12.000 --> 00:00:14.600] Speaker B: Perfect. I'll call you around four.
+```
+
+If a transcript already exists in the selected format, you can skip it,
+overwrite it or cancel the operation.
+
+### Managing the queue
+
+Start the queue manually when you're ready. You can add more recordings
+while the queue is running, change their order, retry failed jobs or remove
+them from the queue.
+
+- **Pause** returns the current recording to the queue.
+- **Resume** restarts the interrupted recording from the beginning.
+- **Stop** cancels the current job.
+
+When you disable transcription, you can also remove the downloaded
+components to free up storage.
 
 ## Troubleshooting
 
-- **OGG/Opus or M4A/AAC is unavailable:** Refresh **Recorder** after the phone
-  finishes starting. If the format remains disabled, open **Diagnostics > Run probe**.
-  Check `recording.available_formats`, `recording.format.opus.error` and
-  `recording.format.aac.error`. If a selected format is unavailable when a call
-  starts, the recorder uses WAV for that call and keeps your preference.
-- **A transcription model is missing or fails verification:** Run **Prepare**
-  again for the affected recording type. For stereo, check the **Whisper model**
-  in **Transcriber settings** first.
+### Only WAV/PCM is available
 
-When reporting a problem, include your Android version, ROM and relevant
-error messages. Omit phone numbers, recording filenames and full logs.
+Refresh the **Recorder** tab once your device has finished booting.
 
-## Current Limitations
+If OGG/Opus or M4A/AAC is still unavailable, open **Diagnostics > Run probe**
+and check these entries:
 
-- Call recording and available formats depend on your device and ROM.
-- Transcription and speaker labels are experimental. Stereo works best
-  with one person per channel. People sharing a channel may not be
-  distinguished reliably.
-- Recording rules, contact integration and filename templates from the
-  original BCR app are not available in BCR Headless.
+```text
+recording.available_formats
+recording.format.opus.error
+recording.format.aac.error
+```
+
+If your preferred format is temporarily unavailable when a call begins,
+BCR Headless uses WAV for that call and keeps your preference for the next one.
+
+### Only one side of the call is audible
+
+Switch to **Mono fallback** in **Recorder settings** and make another test
+call. Some devices accept stereo mode but only record one side of the call.
+
+### Transcription components are missing
+
+Check that the installed components match the recording. Stereo recordings
+require a Whisper model, while mono recordings require TinyDiarize.
+
+If a component is missing or fails verification, run **Prepare** again for
+the appropriate recording type.
+
+### Reporting an issue
+
+If you encounter a problem, please [open an issue](https://github.com/wjdob/BCR-Headless/issues)
+and include:
+
+- Device manufacturer and model
+- Android version and ROM
+- Magisk or KernelSU version
+- BCR Headless version
+- Steps to reproduce the problem
+- Relevant diagnostic messages
+
+**Debug tracking** is off by default. You can enable it under **Diagnostics**
+while troubleshooting.
+
+Please remove phone numbers, filenames and other personal information
+from diagnostic output before posting it.
+
+## Known Limitations
+
+- Call recording support depends on the device and ROM.
+- Transcription and speaker separation are experimental.
+- Speaker separation works best with two participants on separate channels.
+  People sharing a channel may not be identified reliably.
+- Transcription speed and accuracy depend on the device, model and recording quality.
+
+BCR Headless doesn't currently include the recording rules, contact
+integration or custom filename templates available in the original BCR app.
+
+## Advanced Configuration
 
 <details>
-<summary>Advanced: shell commands and configuration</summary>
+<summary>Shell commands and configuration keys</summary>
 
-## Shell Control
-
-From a root shell on the device:
+From a root shell on your device, change to the module directory:
 
 ```sh
 cd /data/adb/modules/bcr.headless
-sh ./action.sh status
-sh ./action.sh config list
-sh ./action.sh probe
-sh ./action.sh transcriber status
-sh ./action.sh output-health transcripts
 ```
 
-To queue a recording without overwriting an existing transcript, then start
-the queue:
-
-```sh
-sh ./action.sh transcriber enqueue skip /sdcard/Recordings/BCRHeadless/example.wav
-sh ./action.sh transcriber start-worker
-```
-
-## Main Configuration Keys
-
-| Setting | Keys |
+| Command | Description |
 | --- | --- |
-| Recording | `recording.enabled`, `recording.stereo`, `recording.format` |
-| Storage and history | `output.dir`, `recording.min_duration`, `recording.log_enabled` |
-| Bitrate per channel | `recording.opus_kbps`, `recording.aac_kbps` |
-| Transcription | `transcriber.enabled`, `transcriber.language`, `transcriber.output_format`, `transcriber.output_dir` |
-| Speaker names | `transcriber.speaker_self_name`, `transcriber.speaker_remote_name` |
-| Diagnostics | `debug.enabled` |
+| `sh ./action.sh status` | Recorder status |
+| `sh ./action.sh config list` | Current configuration |
+| `sh ./action.sh probe` | Device compatibility checks |
+| `sh ./action.sh restart` | Restart the recorder |
+| `sh ./action.sh logs` | Recorder logs |
+| `sh ./action.sh transcriber status` | Transcriber status |
+| `sh ./action.sh transcriber start-worker` | Start the queue |
+| `sh ./action.sh transcriber pause` | Pause the queue |
+| `sh ./action.sh transcriber resume` | Resume the queue |
+| `sh ./action.sh transcriber stop` | Stop the current job |
+
+### Configuration keys
+
+| Setting | Configuration key |
+| --- | --- |
+| Recording | `recording.enabled` |
+| Recording directory | `output.dir` |
+| Minimum duration | `recording.min_duration` |
+| Recording history | `recording.log_enabled` |
+| Stereo recording | `recording.stereo` |
+| Recording format | `recording.format` |
+| Opus bitrate | `recording.opus_kbps` |
+| AAC bitrate | `recording.aac_kbps` |
+| Transcription | `transcriber.enabled` |
+| Transcript directory | `transcriber.output_dir` |
+| Source language | `transcriber.language` |
+| Transcript format | `transcriber.output_format` |
+| Local speaker name | `transcriber.speaker_self_name` |
+| Remote speaker name | `transcriber.speaker_remote_name` |
+| Debug tracking | `debug.enabled` |
 
 </details>
 
@@ -199,10 +332,13 @@ The module ZIP is written to `app/build/distributions/release/`.
 ## Credits
 
 BCR Headless is based on [BCR](https://github.com/chenxiaolong/BCR) by
-Andrew Gunnerson (`chenxiaolong`) and its [contributors](https://github.com/chenxiaolong/BCR/graphs/contributors).
-Interface icons are from [Lucide](https://lucide.dev), distributed under
-the ISC/MIT license terms.
+Andrew Gunnerson (`chenxiaolong`) and its
+[contributors](https://github.com/chenxiaolong/BCR/graphs/contributors).
+
+- [whisper.cpp](https://github.com/ggml-org/whisper.cpp) for offline speech recognition
+- [TinyDiarize](https://github.com/akashmjn/tinydiarize) for speaker turn detection in mono recordings
+- [Lucide](https://lucide.dev) for interface icons, distributed under the ISC/MIT license terms
 
 ## License
 
-This project remains GPLv3. See [`LICENSE`](./LICENSE).
+BCR Headless is licensed under the [GNU General Public License v3.0](./LICENSE).
