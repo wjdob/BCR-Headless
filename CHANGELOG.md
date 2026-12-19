@@ -1,8 +1,8 @@
 ### Version 1.3.2
 
-- Finalize new OGG/Opus recordings with a correct end-of-stream marker and
-  page checksum for stricter players. Adapted from [BCR #922](https://github.com/chenxiaolong/BCR/pull/922).
-- Use AAC-LC on Android 14 and earlier, including at low bitrates, following
+- Improved playback of new OGG/Opus recordings in players that require an
+  end-of-stream marker. Adapted from [BCR #922](https://github.com/chenxiaolong/BCR/pull/922).
+- Improved low-bitrate AAC recording on Android 14 and earlier, following
   [BCR #962](https://github.com/chenxiaolong/BCR/pull/962).
 - Added Storage saver, Balanced, High and Custom recording quality for Opus
   and AAC. Each codec remembers its own bitrate per channel. The WebUI
@@ -11,24 +11,22 @@
 
 ### Version 1.3.1
 
-- Fixed [#1](https://github.com/wjdob/BCR-Headless/issues/1): Recorder retries
-  incomplete encoder checks independently of call capture. A failed boot-time
-  check no longer permanently disables OGG/Opus or M4A/AAC, or resets a saved
-  recording format. Diagnostics now reports individual encoder errors.
-- Separated audio finalization from optional history and notification work.
-  Recorder changes wait for idle, consecutive calls are reconciled, unknown
-  polling results are ignored, and caller lookup is limited to the session.
-- Verified critical state when staging updates. Preserved unreadable history
-  and queue files instead of replacing them with empty data.
-- Added worker ownership and atomic job claims, interruption-aware publication,
-  conflict-safe targets, queue recovery and per-recording dependency checks.
-- Fixed component profile selection, preset-specific model storage, download
-  validation, CLI checks, and safe component removal.
-- Fixed stale daemon status, relative folder hangs and rapid view switches.
-  Activity polling skips library scans. Library rows include available call
-  metadata and queue actions report skipped items across pages.
-- Validated release versions and checksums and shared contract checks across CI
-  and release workflows.
+- Fixed [#1](https://github.com/wjdob/BCR-Headless/issues/1): A temporary
+  startup failure no longer leaves OGG/Opus and M4A/AAC disabled or resets
+  your saved format. Diagnostics shows errors for each format separately.
+- Recorder settings now take effect after the current call. History or
+  notification errors no longer cause completed recordings to be lost.
+- Improved recording reliability and caller identification for back-to-back calls.
+- Updates stop if settings or other essential data cannot be copied. Unreadable
+  recording history and queues are preserved instead of being reset.
+- Improved recovery of interrupted transcription jobs and prevented duplicate
+  processing. Recordings with the same name no longer share a transcript file.
+- Fixed model selection for stereo and mono calls. Downloads are checked before
+  installation, and components in use cannot be removed.
+- Improved responsiveness when switching views or processing a queue. Fixed
+  incorrect recorder status and freezes caused by invalid folder paths.
+- Library now shows call direction and duration when available. Adding recordings
+  across multiple pages reports how many were skipped.
 
 ### Version 1.3.0
 
